@@ -775,12 +775,8 @@ internal object SpatialRenderer {
         h.post {
             if (runningKey == null) return@post
             aodActive = true
-            // 先把层从壁纸树里摘掉（2026-11-28）：AOD 里 HWC 要把
-            // `Wallpaper BBQ wrapper-lock` 从 CLIENT 切 DEVICE，而我们的层挂在
-            // 壁纸 leash 下、又盖在它上面 ⇒ SurfaceFlinger 每帧报
-            // "Invalid device requested composition type change"，直到亮屏。
-            // 摘掉之后壁纸树是干净的，DEVICE 合成才成立。
-            detachLayersForAod()
+            // AOD 里摘不摘层见 [onAodEnterPolicy]（2026-11-28 改）。
+            onAodEnterPolicy()
             // 归位期间必须能画，先把冻结解开（重复进 AOD / 连续两次调用也安全）
             aodFrozen = false
             // 诊断（2026-11-07）：自定义 AOD 下 black=1.0 ⇒ 目标 0（全黑）。
@@ -840,6 +836,48 @@ internal object SpatialRenderer {
 
     /** AOD 期间空间层是否已从壁纸树里摘下（2026-11-28）。只在 GL handler 线程读写。 */
     private var aodDetached = false
+
+    /**
+     * AOD 里摘不摘层：`0` = 智能（默认）/ `1` = 一律摘 / `2` = 从不摘。
+     *
+     * `setprop debug.hyperextreme.aod_detach <0|1|2>`，改完重启 systemui 生效。
+     *
+     * 为什么要有这个开关（2026-11-28 用户实测）：摘层的代价是**AOD 里看不到空间壁纸**。
+     * 「与锁屏一致」的全屏 AOD 本来就把锁屏壁纸压暗显示，我们的层是它的一部分 ⇒
+     * 摘掉就只剩系统原壁纸（用户原话：「进入 aod 之后空间壁纸就消失了」）。
+     * 只有自定义 AOD（全黑背景）摘了才不影响画面 —— 那时摘还有好处（见 [detachLayersForAod]）。
+     */
+    private fun aodDetachPolicy(): Int = runCatching {
+        HookRuntime.systemProperty("debug.hyperextreme.aod_detach").trim().toIntOrNull() ?: 0
+    }.getOrDefault(0)
+
+    /**
+     * 当前息屏样式在 AOD 里**看得见壁纸**吗（= 总开关开 + 样式「与锁屏一致」）。
+     *
+     * 口径与系统一致，见 `data/AodState`：`doze_always_on == 1 && full_screen_aod_on == 1`。
+     * 读不到就按 `false`（= 当作自定义 AOD，摘层；画面本来就是全黑，摘错不影响观感）。
+     */
+    private fun aodShowsWallpaper(): Boolean = runCatching {
+        val ctx = HookRuntime.appContext() ?: return false
+        com.frederic22.hyperextreme.data.AodState.enabled(ctx) &&
+            com.frederic22.hyperextreme.data.AodState.fullScreen(ctx)
+    }.getOrDefault(false)
+
+    /**
+     * 进 AOD（`doWallpaperBlackAnim(false)`）时怎么处理层。
+     *
+     * * `1`（旧的 900052 行为）：一律摘。壁纸树干净，但「与锁屏一致」的 AOD 会缺图。
+     * * `2`：从不摘（900047 之前的行为）。
+     * * `0`（默认）：**看得见壁纸的 AOD 不摘**，全黑的（自定义）AOD 照摘。
+     *   `DOZE_SUSPEND`（面板熄灭、屏幕全黑）那一段由显示状态监听补摘，见 [watchDisplayState]。
+     */
+    private fun onAodEnterPolicy() {
+        when (aodDetachPolicy()) {
+            1 -> detachLayersForAod()
+            2 -> Unit
+            else -> if (!aodShowsWallpaper()) detachLayersForAod()
+        }
+    }
 
     /**
      * 把每一份空间层从壁纸 leash 上摘下来并隐藏。
@@ -1682,11 +1720,11 @@ internal object SpatialRenderer {
                     handler?.post {
                         if (runningKey == null) return@post
                         raiseLockedNow("灭屏", draw = false)
-                        // **息屏就把层摘掉**（2026-11-28）：AOD 的 `doWallpaperBlackAnim` 回调
-                        // 比 SurfaceFlinger 的合成计划晚，等到那时摘已经来不及 —— SF 已经把
-                        // `wrapper-lock` 的 CLIENT→DEVICE 请求发出去，被 HWC 拒绝后会一直重试
-                        // 到亮屏。息屏广播更早，在这里摘才能让 AOD 第一次合成就是干净的。
-                        detachLayersForAod()
+                        // **息屏这一下不再无条件摘层**（2026-11-28 用户的实测反馈）：
+                        // 「与锁屏一致」的 AOD 会把壁纸压暗显示，摘掉就只剩系统原壁纸
+                        // ⇒ 用户看到「进 AOD 空间壁纸消失」。摘层改到
+                        // [onAodEnterPolicy]（进 AOD 时按息屏样式判）和
+                        // [watchDisplayState]（面板真的熄灭时才摘）。
                     }
                     return
                 }
@@ -1742,6 +1780,60 @@ internal object SpatialRenderer {
             }
             screenReceiver = r
         }.onFailure { HookRuntime.log("SPATIAL 注册灭亮屏广播失败：${it.javaClass.simpleName}") }
+        watchDisplayState(ctx)
+    }
+
+    /** 显示状态监听（2026-11-28）。见 [watchDisplayState]。 */
+    private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
+
+    /**
+     * 盯住屏幕电源状态：只在**面板真的熄灭**（`DOZE_SUSPEND`）时才把空间层从壁纸树摘下。
+     *
+     * 为什么不能像 900052 那样用息屏广播：广播只说「屏幕要灭了」，而「与锁屏一致」的 AOD
+     * 紧跟着就要把锁屏壁纸（连我们这层一起）压暗显示 —— 那时候摘，AOD 里就没有空间壁纸了
+     * （用户 2026-11-28 实测反馈「进 AOD 就消失」）。`DOZE_SUSPEND` 是面板已关的阶段，
+     * 摘了不影响观感，还能让 HWC 把 `Wallpaper BBQ wrapper-lock` 走 DEVICE 合成
+     * （我们这层是 CLIENT，挂在壁纸树里时那条切换会被拒，见 [detachLayersForAod]）。
+     */
+    private fun watchDisplayState(ctx: Context) {
+        if (displayListener != null) return
+        runCatching {
+            val dm = ctx.getSystemService(Context.DISPLAY_SERVICE)
+                as android.hardware.display.DisplayManager
+            val l = object : android.hardware.display.DisplayManager.DisplayListener {
+                override fun onDisplayAdded(displayId: Int) = Unit
+                override fun onDisplayRemoved(displayId: Int) = Unit
+                override fun onDisplayChanged(displayId: Int) {
+                    if (displayId != android.view.Display.DEFAULT_DISPLAY) return
+                    val state = displayState(dm)
+                    handler?.post { onDisplayStateChanged(state) }
+                }
+            }
+            dm.registerDisplayListener(l, handler)
+            displayListener = l
+            // 注册这一刻可能已经在 AOD 里（systemui 刚被重启就是这个情形）。
+            val now = displayState(dm)
+            handler?.post { onDisplayStateChanged(now) }
+        }.onFailure {
+            HookRuntime.log("SPATIAL 注册显示状态监听失败：${it.javaClass.simpleName}")
+        }
+    }
+
+    private fun displayState(dm: android.hardware.display.DisplayManager): Int = runCatching {
+        dm.getDisplay(android.view.Display.DEFAULT_DISPLAY).state
+    }.getOrDefault(-1)
+
+    /** [watchDisplayState] 的回调（GL handler 线程）。只在智能模式（`aod_detach=0`）下动作。 */
+    private fun onDisplayStateChanged(state: Int) {
+        if (runningKey == null) return
+        if (aodDetachPolicy() != 0) return // 1 / 2 的行为由 [onAodEnterPolicy] 一处决定
+        HookRuntime.vlog("SPATIAL 显示状态 → $state（摘下=$aodDetached）")
+        when (state) {
+            android.view.Display.STATE_DOZE_SUSPEND -> detachLayersForAod()
+            android.view.Display.STATE_ON, android.view.Display.STATE_DOZE -> attachLayersAfterAod()
+            // AOD 关着时 OFF 就是全黑屏，摘掉；AOD 开着时 OFF 只是一帧过渡，别动。
+            android.view.Display.STATE_OFF -> if (!aodShowsWallpaper()) detachLayersForAod()
+        }
     }
 
     /** 摘掉旧的监听器再走一遍 [startSensor]（内部会重建 listener 并重新注册）。 */
