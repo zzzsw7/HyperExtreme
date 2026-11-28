@@ -1682,6 +1682,11 @@ internal object SpatialRenderer {
                     handler?.post {
                         if (runningKey == null) return@post
                         raiseLockedNow("灭屏", draw = false)
+                        // **息屏就把层摘掉**（2026-11-28）：AOD 的 `doWallpaperBlackAnim` 回调
+                        // 比 SurfaceFlinger 的合成计划晚，等到那时摘已经来不及 —— SF 已经把
+                        // `wrapper-lock` 的 CLIENT→DEVICE 请求发出去，被 HWC 拒绝后会一直重试
+                        // 到亮屏。息屏广播更早，在这里摘才能让 AOD 第一次合成就是干净的。
+                        detachLayersForAod()
                     }
                     return
                 }
@@ -1715,6 +1720,8 @@ internal object SpatialRenderer {
                         if (aodDim < 0.999f) applyDimLocked(1f)
                     }
                     reregisterSensor(c ?: ctx)
+                    // 息屏时摘下的层在这里挂回去（2026-11-28），必须在补帧之前。
+                    attachLayersAfterAod()
                     // **亮屏当帧补一帧**（2026-11-18）：不补的话，层里停着的是 AOD 那帧
                     // （压暗过的），而 `DRAW_EPS` 死区意味着不动手机就不会重画 —— 用户看到的就是
                     // "亮屏后不晃动手机，壁纸一直灰蒙蒙"。这里同步补，和 `onExitAod()` 的复位同口径。
