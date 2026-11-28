@@ -775,6 +775,12 @@ internal object SpatialRenderer {
         h.post {
             if (runningKey == null) return@post
             aodActive = true
+            // 先把层从壁纸树里摘掉（2026-11-28）：AOD 里 HWC 要把
+            // `Wallpaper BBQ wrapper-lock` 从 CLIENT 切 DEVICE，而我们的层挂在
+            // 壁纸 leash 下、又盖在它上面 ⇒ SurfaceFlinger 每帧报
+            // "Invalid device requested composition type change"，直到亮屏。
+            // 摘掉之后壁纸树是干净的，DEVICE 合成才成立。
+            detachLayersForAod()
             // 归位期间必须能画，先把冻结解开（重复进 AOD / 连续两次调用也安全）
             aodFrozen = false
             // 诊断（2026-11-07）：自定义 AOD 下 black=1.0 ⇒ 目标 0（全黑）。
@@ -809,6 +815,9 @@ internal object SpatialRenderer {
         h.post {
             if (runningKey == null) return@post
             aodActive = false
+            // 先挂回壁纸树（2026-11-28）：AOD 期间是摘下来的，亮屏第一帧之前必须回去，
+            // 否则锁屏上没有我们的层（会露出系统壁纸）。
+            attachLayersAfterAod()
             cancelAodHomeLocked()
             aodFrozen = false
 
@@ -826,6 +835,65 @@ internal object SpatialRenderer {
                 "SPATIAL AOD 退出：亮度复位 + 解冻（aodDim=${"%.2f".format(aodDim)} " +
                     "dimTick=${dimTick != null} transFrozen=$transitionFrozen）",
             )
+        }
+    }
+
+    /** AOD 期间空间层是否已从壁纸树里摘下（2026-11-28）。只在 GL handler 线程读写。 */
+    private var aodDetached = false
+
+    /**
+     * 把每一份空间层从壁纸 leash 上摘下来并隐藏。
+     *
+     * 为什么（2026-11-28 真机定位）：我们的层挂在
+     * `MiuiKeyguardPictorialWallpaper` 的 leash 下、并盖住 `Wallpaper BBQ wrapper-lock`。
+     * 息屏进 AOD（DOZE_SUSPEND）时系统要把 `wrapper-lock` 从 CLIENT 切成 DEVICE 交给 HWC，
+     * 而子树里多出我们这一层 ⇒ HWC 拒绝，SurfaceFlinger 每帧重试
+     * （`Invalid device requested composition type change: Client (1) --> Device (2)`），
+     * 一直到亮屏。摘掉之后壁纸树是干净的，DEVICE 合成才成立。
+     */
+    private fun detachLayersForAod() {
+        if (aodDetached) return
+        aodDetached = true
+        runCatching {
+            val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
+            val tx = txClass.getConstructor().newInstance()
+            val reparent = txClass.getMethod(
+                "reparent", android.view.SurfaceControl::class.java, android.view.SurfaceControl::class.java,
+            )
+            val hide = txClass.getMethod("hide", android.view.SurfaceControl::class.java)
+            for (m in mounts) {
+                reparent.invoke(tx, m.sc, null)
+                hide.invoke(tx, m.sc)
+            }
+            txClass.getMethod("apply").invoke(tx)
+            HookRuntime.log("SPATIAL AOD：空间层已摘下（${mounts.size} 份），壁纸可走 DEVICE 合成")
+        }.onFailure {
+            HookRuntime.log("SPATIAL AOD：摘层失败 ${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
+
+    /** 退出 AOD：把每一份挂回原来的 leash 并显示（[detachLayersForAod] 的逆操作）。 */
+    private fun attachLayersAfterAod() {
+        if (!aodDetached) return
+        aodDetached = false
+        runCatching {
+            val txClass = Class.forName("android.view.SurfaceControl\$Transaction", false, javaClass.classLoader)
+            val tx = txClass.getConstructor().newInstance()
+            val reparent = txClass.getMethod(
+                "reparent", android.view.SurfaceControl::class.java, android.view.SurfaceControl::class.java,
+            )
+            val show = txClass.getMethod("show", android.view.SurfaceControl::class.java)
+            var attached = 0
+            for (m in mounts) {
+                val leash = m.leash ?: continue
+                reparent.invoke(tx, m.sc, leash)
+                show.invoke(tx, m.sc)
+                attached++
+            }
+            txClass.getMethod("apply").invoke(tx)
+            HookRuntime.log("SPATIAL AOD：空间层已挂回（$attached/${mounts.size} 份）")
+        }.onFailure {
+            HookRuntime.log("SPATIAL AOD：挂回失败 ${it.javaClass.simpleName}: ${it.message}")
         }
     }
 
@@ -1947,6 +2015,7 @@ internal object SpatialRenderer {
         val id = runningKey
         // 渲染器重建 ⇒ AOD 状态一起归零（否则下次启动会带着上一轮的 true，主体永不复位）。
         aodActive = false
+        aodDetached = false
         // 传感器先摘（否则回调还会往已销毁的 GL 上 post）
         runCatching { gravityListener?.let { sensorManager?.unregisterListener(it) } }
         runCatching { screenReceiver?.let { HookRuntime.appContext()?.unregisterReceiver(it) } }
