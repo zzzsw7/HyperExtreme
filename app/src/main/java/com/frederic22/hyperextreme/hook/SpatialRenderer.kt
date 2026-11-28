@@ -869,7 +869,11 @@ internal object SpatialRenderer {
      * * `1`（旧的 900052 行为）：一律摘。壁纸树干净，但「与锁屏一致」的 AOD 会缺图。
      * * `2`：从不摘（900047 之前的行为）。
      * * `0`（默认）：**看得见壁纸的 AOD 不摘**，全黑的（自定义）AOD 照摘。
-     *   `DOZE_SUSPEND`（面板熄灭、屏幕全黑）那一段由显示状态监听补摘，见 [watchDisplayState]。
+     *
+     * 为什么不在 `DOZE_SUSPEND`（面板熄灭）那一段补摘：实测（900053/54 真机，4 次进出 AOD）
+     * 层挂着与摘掉都是 **0 条** `Invalid device requested composition type change`，
+     * 摘它换不来收益；而在 `DOZE_SUSPEND → DOZE`（AOD 亮起）时再挂回，
+     * 有挂晚一帧、露出系统原壁纸的风险（真机抓到过一帧）。⇒ 看得见壁纸的 AOD 全程不碰。
      */
     private fun onAodEnterPolicy() {
         when (aodDetachPolicy()) {
@@ -1722,9 +1726,8 @@ internal object SpatialRenderer {
                         raiseLockedNow("灭屏", draw = false)
                         // **息屏这一下不再无条件摘层**（2026-11-28 用户的实测反馈）：
                         // 「与锁屏一致」的 AOD 会把壁纸压暗显示，摘掉就只剩系统原壁纸
-                        // ⇒ 用户看到「进 AOD 空间壁纸消失」。摘层改到
-                        // [onAodEnterPolicy]（进 AOD 时按息屏样式判）和
-                        // [watchDisplayState]（面板真的熄灭时才摘）。
+                        // ⇒ 用户看到「进 AOD 空间壁纸消失」。摘层改到 [onAodEnterPolicy]：
+                        // 看得见壁纸的 AOD 全程不摘，全黑的（自定义）AOD 才摘。
                     }
                     return
                 }
@@ -1780,60 +1783,6 @@ internal object SpatialRenderer {
             }
             screenReceiver = r
         }.onFailure { HookRuntime.log("SPATIAL 注册灭亮屏广播失败：${it.javaClass.simpleName}") }
-        watchDisplayState(ctx)
-    }
-
-    /** 显示状态监听（2026-11-28）。见 [watchDisplayState]。 */
-    private var displayListener: android.hardware.display.DisplayManager.DisplayListener? = null
-
-    /**
-     * 盯住屏幕电源状态：只在**面板真的熄灭**（`DOZE_SUSPEND`）时才把空间层从壁纸树摘下。
-     *
-     * 为什么不能像 900052 那样用息屏广播：广播只说「屏幕要灭了」，而「与锁屏一致」的 AOD
-     * 紧跟着就要把锁屏壁纸（连我们这层一起）压暗显示 —— 那时候摘，AOD 里就没有空间壁纸了
-     * （用户 2026-11-28 实测反馈「进 AOD 就消失」）。`DOZE_SUSPEND` 是面板已关的阶段，
-     * 摘了不影响观感，还能让 HWC 把 `Wallpaper BBQ wrapper-lock` 走 DEVICE 合成
-     * （我们这层是 CLIENT，挂在壁纸树里时那条切换会被拒，见 [detachLayersForAod]）。
-     */
-    private fun watchDisplayState(ctx: Context) {
-        if (displayListener != null) return
-        runCatching {
-            val dm = ctx.getSystemService(Context.DISPLAY_SERVICE)
-                as android.hardware.display.DisplayManager
-            val l = object : android.hardware.display.DisplayManager.DisplayListener {
-                override fun onDisplayAdded(displayId: Int) = Unit
-                override fun onDisplayRemoved(displayId: Int) = Unit
-                override fun onDisplayChanged(displayId: Int) {
-                    if (displayId != android.view.Display.DEFAULT_DISPLAY) return
-                    val state = displayState(dm)
-                    handler?.post { onDisplayStateChanged(state) }
-                }
-            }
-            dm.registerDisplayListener(l, handler)
-            displayListener = l
-            // 注册这一刻可能已经在 AOD 里（systemui 刚被重启就是这个情形）。
-            val now = displayState(dm)
-            handler?.post { onDisplayStateChanged(now) }
-        }.onFailure {
-            HookRuntime.log("SPATIAL 注册显示状态监听失败：${it.javaClass.simpleName}")
-        }
-    }
-
-    private fun displayState(dm: android.hardware.display.DisplayManager): Int = runCatching {
-        dm.getDisplay(android.view.Display.DEFAULT_DISPLAY).state
-    }.getOrDefault(-1)
-
-    /** [watchDisplayState] 的回调（GL handler 线程）。只在智能模式（`aod_detach=0`）下动作。 */
-    private fun onDisplayStateChanged(state: Int) {
-        if (runningKey == null) return
-        if (aodDetachPolicy() != 0) return // 1 / 2 的行为由 [onAodEnterPolicy] 一处决定
-        HookRuntime.vlog("SPATIAL 显示状态 → $state（摘下=$aodDetached）")
-        when (state) {
-            android.view.Display.STATE_DOZE_SUSPEND -> detachLayersForAod()
-            android.view.Display.STATE_ON, android.view.Display.STATE_DOZE -> attachLayersAfterAod()
-            // AOD 关着时 OFF 就是全黑屏，摘掉；AOD 开着时 OFF 只是一帧过渡，别动。
-            android.view.Display.STATE_OFF -> if (!aodShowsWallpaper()) detachLayersForAod()
-        }
     }
 
     /** 摘掉旧的监听器再走一遍 [startSensor]（内部会重建 listener 并重新注册）。 */
