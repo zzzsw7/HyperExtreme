@@ -249,18 +249,25 @@ internal object Coexist {
         if (!triedLoaders.add(cl)) return
         runCatching {
             val c = Class.forName(MC_MAIN, false, cl)
-            val f = c.getField("sCoverMode")
-            val m = c.getMethod("keepsWallpaper")
+            // sCoverMode 可能不是 public（Enhanced 就是 static volatile boolean，包级私有）
+            // 所以 getField 只找 public 字段，会抛 NoSuchFieldException。先 public，退回 declared。
+            val f = runCatching { c.getField("sCoverMode") }
+                .recoverCatching { c.getDeclaredField("sCoverMode").apply { isAccessible = true } }
+                .getOrThrow()
+            // keepsWallpaper() 只有原版 HMC 才有（它有 KEEP 保留壁纸样式）；
+            // Enhanced 的 CoverCardStyle 只有 FULL/CARD，从来不保留壁纸 =>
+            // 方法缺席时按 false 处理，不能因为少这一个方法就把整条识别判失败（2026-11-29）。
+            val m = runCatching { c.getMethod("keepsWallpaper") }.getOrNull()
             mainClass = c
             fCoverMode = f
             mKeepsWallpaper = m
-            // ⚠️ 不要把 `warnedNoClass` 重置：SystemUI 里每个模块都有各自的 classloader，
-            //    每来一个都 `Class.forName` 一次（失败也只要几微秒），但日志不该跟着刷。
+            // 不要把 warnedNoClass 重置：SystemUI 里每个模块都有各自的 classloader，
+            // 每来一个都 Class.forName 一次（失败也只要几微秒），但日志不该跟着刷。
             val cover = runCatching { f.getBoolean(null) }.getOrDefault(false)
-            val keep = runCatching { m.invoke(null) as? Boolean }.getOrNull()
+            val keep = m?.let { runCatching { it.invoke(null) as? Boolean }.getOrNull() }
             HookRuntime.log(
-                "MUSIC_COVER 已接入 MC 状态（$MC_MAIN）" +
-                    "：sCoverMode=$cover keepsWallpaper=$keep",
+                "MUSIC_COVER 已接入 MC 状态（" + MC_MAIN + "）：sCoverMode=" + cover +
+                    " keepsWallpaper=" + (keep?.toString() ?: "n/a"),
             )
             // 拿到类就顺手装 0 延迟的进出信号
             installModeHooks(cl)
@@ -334,15 +341,15 @@ internal object Coexist {
     private fun rawCoverOn(): Boolean? {
         // **桌面态不让路**（v1.22.104）：MC 的封面只在锁屏，`sCoverMode` 解锁后仍是 true。
         if (!keyguardVisible) return false
-        val f = fCoverMode
-        val m = mKeepsWallpaper
-        if (f != null && m != null) {
-            val ok = runCatching {
-                if (!f.getBoolean(null)) false else !(m.invoke(null) as Boolean)
-            }.getOrNull()
-            if (ok != null) return ok
-        }
-        return artOnFromBroadcast
+        val f = fCoverMode ?: return artOnFromBroadcast
+        val cover = runCatching { f.getBoolean(null) }.getOrNull() ?: return artOnFromBroadcast
+        if (!cover) return false
+        // 有 `keepsWallpaper()` 就按它（原版 HMC 的 KEEP 样式）；没有（Enhanced 只有 FULL/CARD）
+        // ⇒ 从不保留壁纸，按 keep=false 处理（2026-11-29）。
+        val keep = mKeepsWallpaper?.let {
+            runCatching { it.invoke(null) as? Boolean }.getOrNull()
+        } ?: false
+        return !keep
     }
 
     private fun apply(raw: Boolean?) {
