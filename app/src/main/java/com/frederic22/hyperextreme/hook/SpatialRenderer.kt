@@ -105,19 +105,24 @@ internal object SpatialRenderer {
     private const val STOP_HOLD_MS = SpatialGlCore.STOP_HOLD_MS
 
     /**
-     * 陀螺仪采样周期（微秒）：**33ms = 30Hz**（2026-11-29 抗耗电改动，原来是
-     * `SENSOR_DELAY_GAME` 的 20ms/50Hz）。
+     * 陀螺仪采样周期（微秒）：**16ms ≈ 62.5Hz**（2026-11-29，用户要求「至少 60 帧」）。
      *
-     * 真机定位（`logs/root-cause-systemui-10cpu.md`）：systemui 静止时主线程 **8–10% 单核**，
-     * 来源就是这条陀螺仪回路 —— 每个事件除了我们自己几行积分，还要跑 MIUI 塞在
-     * `SensorEventQueue.dispatchSensorEvent` 里的兼容性检查（`checkDisableSensor` /
-     * `getVirtualDisplayFromApplicationInfo` / `MiuiWindowConfiguration.isLetterBoxed` …），
-     * 单次约 0.9–1.2ms，50Hz ⇒ 8–10%，主线程每秒被唤醒 100+ 次。
+     * 历史：原来 `SENSOR_DELAY_GAME`（20ms/50Hz）常开 ⇒ systemui 静止烧 8–10% 单核
+     * （`logs/root-cause-systemui-10cpu.md`：每个事件还要跑 MIUI 塞在
+     * `SensorEventQueue.dispatchSensorEvent` 里的兼容性检查，单次 ≈1ms）。
+     * 先降到 30Hz 省电，但用户实机觉得「太卡」⇒ 回到 60Hz 档。
      *
-     * 降到 30Hz 直接省掉 40%；配合 [needsSensor]（解锁后干脆不注册）日常基本归零。
-     * 视差跟手的富裕度足够：`DRAW_EPS` 死区 + 16ms 重绘节流本来就把有效帧率压在 ~60 以下。
+     * 省电不再靠降采样，而是靠两条**不损失手感**的措施：
+     * * [needsSensor]：锁屏档解锁后干脆不注册（桌面根本看不见空间壁纸）；
+     * * [requestDraw]：静止且不在归位时一帧不画（原来噪声就能越过 `DRAW_EPS` ⇒ 锁屏空转 48fps）。
+     *
+     * 采样取 16ms 而不是 20ms：重绘节流是 [DRAW_THROTTLE_MS]，两者要留 ~4ms 余量，
+     * 否则正好卡在阈值上会被节流掉一半帧（等效掉回 30fps）。
      */
-    private const val GYRO_PERIOD_US = 33_000
+    private const val GYRO_PERIOD_US = 16_000
+
+    /** 重绘节流（毫秒）：60Hz 采样要配 ≤12ms 的节流余量，否则抖动会被削成 30fps。 */
+    private const val DRAW_THROTTLE_MS = 12L
 
     /** 解锁后多久真正停掉陀螺仪（见 [fadeOutOnUnlock]）：够淡出跑完、又留足看门狗兜底时间。 */
     private const val UNLOCK_SENSOR_PAUSE_MS = 1200L
@@ -1939,7 +1944,7 @@ internal object SpatialRenderer {
             sensorManager = sm
             gravityListener = listener
             HookRuntime.log(
-                "SPATIAL gyro OK ${GYRO_PERIOD_US / 1000}Hz " +
+                "SPATIAL gyro OK ${1_000_000 / GYRO_PERIOD_US}Hz " +
                     "fullScale=${Math.toDegrees(FULL_SCALE_RAD.toDouble()).toInt()}deg tau=${GYRO_TAU_MS}ms",
             )
         }.onFailure { HookRuntime.log("SPATIAL 传感器注册失败：${it.message}") }
@@ -2069,7 +2074,8 @@ internal object SpatialRenderer {
             ) {
                 return
             }
-            if (now - lastDrawAt < 16) return
+            // 60Hz 采样 + 12ms 节流：留 4ms 余量给传感器抖动，否则会被削成 30fps（见 GYRO_PERIOD_US）。
+            if (now - lastDrawAt < DRAW_THROTTLE_MS) return
         }
         lastDrawAt = now
         lastDrawnYaw = yaw
