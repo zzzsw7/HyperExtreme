@@ -104,6 +104,24 @@ internal object SpatialRenderer {
     /** 见 [SpatialGlCore.STOP_HOLD_MS]。 */
     private const val STOP_HOLD_MS = SpatialGlCore.STOP_HOLD_MS
 
+    /**
+     * 陀螺仪采样周期（微秒）：**33ms = 30Hz**（2026-11-29 抗耗电改动，原来是
+     * `SENSOR_DELAY_GAME` 的 20ms/50Hz）。
+     *
+     * 真机定位（`logs/root-cause-systemui-10cpu.md`）：systemui 静止时主线程 **8–10% 单核**，
+     * 来源就是这条陀螺仪回路 —— 每个事件除了我们自己几行积分，还要跑 MIUI 塞在
+     * `SensorEventQueue.dispatchSensorEvent` 里的兼容性检查（`checkDisableSensor` /
+     * `getVirtualDisplayFromApplicationInfo` / `MiuiWindowConfiguration.isLetterBoxed` …），
+     * 单次约 0.9–1.2ms，50Hz ⇒ 8–10%，主线程每秒被唤醒 100+ 次。
+     *
+     * 降到 30Hz 直接省掉 40%；配合 [needsSensor]（解锁后干脆不注册）日常基本归零。
+     * 视差跟手的富裕度足够：`DRAW_EPS` 死区 + 16ms 重绘节流本来就把有效帧率压在 ~60 以下。
+     */
+    private const val GYRO_PERIOD_US = 33_000
+
+    /** 解锁后多久真正停掉陀螺仪（见 [fadeOutOnUnlock]）：够淡出跑完、又留足看门狗兜底时间。 */
+    private const val UNLOCK_SENSOR_PAUSE_MS = 1200L
+
     /** 见 [SpatialGlCore.HOME_DURATION_MS]（750ms，ease-out quartic）。 */
     private const val HOME_DURATION_MS = SpatialGlCore.HOME_DURATION_MS
 
@@ -619,6 +637,11 @@ internal object SpatialRenderer {
         val h = handler ?: return
         h.post {
             if (runningKey == null) return@post
+            // **解锁后过一会儿再停陀螺仪**（2026-11-29，见 [GYRO_PERIOD_US]）。
+            // 不能立刻停：解锁淡出期间的 `transitionFrozen` 看门狗就是这条传感器回调
+            // （见 [FROZEN_TIMEOUT_MS]），立刻停掉，GL 万一卡在 swap 上就没有兜底了。
+            // 淡出本身 380~460ms，1.2s 足够；期间又回锁屏的话 [needsSensor] 会说不该停。
+            h.postDelayed({ syncSensor("解锁完成") }, UNLOCK_SENSOR_PAUSE_MS)
             // **AOD 归位 / 压暗动画必须先作废**（2026-11-05 v1.17.6，真机日志实证）：
             // 这两条 tick 是 handler 异步节拍，归位一次要跑几百毫秒到几秒（GL 忙时被拉长）。
             // AOD 直接解锁不经过 `onExitAod()` ⇒ 没人取消它们 ⇒ 归位落地时会把刚复位的
@@ -822,7 +845,8 @@ internal object SpatialRenderer {
             // 一直是黑帧，表现和「压暗不恢复」一模一样（退出回调本身不来时就是真不恢复）。
             unfreezeTransition()
             animateDimLocked(h, 1f, AOD_ANIM_MS)
-            HookRuntime.appContext()?.let { reregisterSensor(it) }
+            // 退出 AOD 回到锁屏 ⇒ 姿态又要跟手（系统在 AOD 里停过这条传感器）。
+            refreshSensor("退出 AOD")
             // **回锁屏必须可见**（v1.20.5）：自定义 AOD 全程黑屏，进 AOD 时若是停在淡出的 0
             // 上（锁存没落地 / 压根没有 raise 来过）根本看不出来，退出时也没人再抬 ⇒ 锁屏缺图。
             raiseLockedNow("退出 AOD")
@@ -1075,7 +1099,11 @@ internal object SpatialRenderer {
      */
     fun resetAlpha() {
         val h = handler ?: return
-        h.post { requestRaiseLocked(h) }
+        h.post {
+            // 锁屏出现 ⇒ 姿态又要跟手了（解锁时被 [stopSensor] 停掉的在这里重新注册）。
+            syncSensor("锁屏出现")
+            requestRaiseLocked(h)
+        }
     }
 
     /**
@@ -1760,7 +1788,9 @@ internal object SpatialRenderer {
                         dimTarget = 1f
                         if (aodDim < 0.999f) applyDimLocked(1f)
                     }
-                    reregisterSensor(c ?: ctx)
+                    // 亮屏：系统会停掉这条非 wake-up 传感器且不自动恢复 ⇒ 强制重注册；
+                    // 但「锁屏档 + 已解锁」时不注册（2026-11-29 抗耗电，见 [GYRO_PERIOD_US]）。
+                    refreshSensor("亮屏", c ?: ctx)
                     // 息屏时摘下的层在这里挂回去（2026-11-28），必须在补帧之前。
                     attachLayersAfterAod()
                     // **亮屏当帧补一帧**（2026-11-18）：不补的话，层里停着的是 AOD 那帧
@@ -1794,6 +1824,12 @@ internal object SpatialRenderer {
     }
 
     private fun startSensor(ctx: Context) {
+        // **当前不需要就别注册**（2026-11-29 抗耗电）：启动这一刻可能正停在桌面、
+        // 而锁屏档的空间壁纸在桌面根本看不见。锁屏出现时 [resetAlpha] 会再调 [syncSensor]。
+        if (!needsSensor()) {
+            HookRuntime.log("SPATIAL 陀螺仪跳过注册（熄屏 / 锁屏档已解锁）")
+            return
+        }
         runCatching {
             val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as android.hardware.SensorManager
             val gyro = sm.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE)
@@ -1892,15 +1928,70 @@ internal object SpatialRenderer {
 
                 override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) = Unit
             }
-            sm.registerListener(
-                listener, gyro, android.hardware.SensorManager.SENSOR_DELAY_GAME,
-            )
+            sm.registerListener(listener, gyro, GYRO_PERIOD_US)
             sensorManager = sm
             gravityListener = listener
             HookRuntime.log(
-                "SPATIAL gyro OK fullScale=${Math.toDegrees(FULL_SCALE_RAD.toDouble()).toInt()}deg tau=${GYRO_TAU_MS}ms",
+                "SPATIAL gyro OK ${GYRO_PERIOD_US / 1000}Hz " +
+                    "fullScale=${Math.toDegrees(FULL_SCALE_RAD.toDouble()).toInt()}deg tau=${GYRO_TAU_MS}ms",
             )
         }.onFailure { HookRuntime.log("SPATIAL 传感器注册失败：${it.message}") }
+    }
+
+    /**
+     * **现在还需要陀螺仪吗**（2026-11-29，抗耗电）。
+     *
+     * 这台机器上 systemui 静止烧 8–10% 单核就来自这条 50Hz 回路（见 [GYRO_PERIOD_US]）。
+     * 而空间壁纸在「锁屏档」下**解锁后根本看不见**（层已经淡出到 0），继续 50Hz 纯粹白烧 ——
+     * 实测定位时设备正停在桌面（`topResumedActivity=com.omarea.vtools`）却仍有 8%。
+     *
+     * 口径与 [SpatialWallpaperAlpha] / [SpatialForegroundHider] 一致：
+     * `PROP_SCOPE == SPATIAL_SCOPE_LOCK` 时才跟着锁屏状态开关；桌面/全局档照旧常开。
+     */
+    private fun needsSensor(): Boolean {
+        // 现场对照开关（A/B 量 CPU 用，不影响默认行为）：`setprop debug.hyperextreme.gyro_gate 0`
+        // ⇒ 退回「一律常开」的老行为，方便复测 2026-11-29 之前的 8–10%。
+        if (HookRuntime.systemProperty("debug.hyperextreme.gyro_gate").trim() == "0") return true
+        if (!screenOn()) return false // 灭屏时系统自己会停掉非 wake-up 传感器
+        val scope = HookRuntime.systemProperty(com.frederic22.hyperextreme.data.SpatialFlag.PROP_SCOPE)
+            .trim().toIntOrNull()
+            ?: com.frederic22.hyperextreme.data.MaskPrefs.SPATIAL_SCOPE_LOCK
+        if (scope != com.frederic22.hyperextreme.data.MaskPrefs.SPATIAL_SCOPE_LOCK) return true
+        // 锁屏档：只有锁屏界面看得见 ⇒ 解锁后不用跟姿态。
+        // 先问 KeyguardManager（权威），拿不到再看 `PROP_KEYGUARD`（SpatialUnlockFade 在
+        // `notifyKeyguardState` 里写的真值），都没有就保守按「要」（宁可多烧一点也不要不跟手）。
+        return queryKeyguardLocked(null)
+            ?: (HookRuntime.systemProperty(com.frederic22.hyperextreme.data.SpatialFlag.PROP_KEYGUARD)
+                .trim() != "0")
+    }
+
+    /** 停掉陀螺仪（幂等），原因写进日志便于现场判断。 */
+    private fun stopSensor(reason: String) {
+        val l = gravityListener ?: return
+        runCatching { sensorManager?.unregisterListener(l) }
+        gravityListener = null
+        sensorManager = null
+        HookRuntime.log("SPATIAL 陀螺仪已停用（$reason）")
+    }
+
+    /**
+     * 亮屏 / 退出 AOD 后**强制**重注册（系统会停掉非 wake-up 传感器且不自动恢复），
+     * 但当前不需要（熄屏 / 解锁态 + 锁屏档）就保持停用。
+     */
+    private fun refreshSensor(reason: String, ctx: Context? = null) {
+        if (!needsSensor()) {
+            stopSensor(reason)
+            return
+        }
+        reregisterSensor(ctx ?: HookRuntime.appContext() ?: return)
+    }
+
+    /** 锁屏出现 / 解锁：按 [needsSensor] 开或关（不强制重注册，避免重复注册）。 */
+    private fun syncSensor(reason: String, ctx: Context? = null) {
+        when {
+            !needsSensor() -> stopSensor(reason)
+            gravityListener == null -> (ctx ?: HookRuntime.appContext())?.let { startSensor(it) }
+        }
     }
 
     /**
