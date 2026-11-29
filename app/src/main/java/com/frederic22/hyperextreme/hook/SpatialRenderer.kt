@@ -1923,7 +1923,14 @@ internal object SpatialRenderer {
                                 " rateY=${"%.2f".format(rateYaw)} homing=$homing",
                         )
                     }
-                    requestDraw()
+                    // **静止且不在归位 ⇒ 一帧都不画**（2026-11-29 抗耗电，真机实测）。
+                    //
+                    // 原来这里无条件 `requestDraw()`，靠它内部的 `DRAW_EPS = 1e-4` 兜静止：
+                    // 但陀螺噪声经 50ms 低通后仍能越过 1e-4 ⇒ 锁屏静止时以 **~48fps 连续重绘**，
+                    // `dumpsys gfxinfo` 48fps、systemui 主线程 **6.78% 单核**；
+                    // 把渲染器停掉（`spatial_active=0`）后同样的锁屏只剩 **0.06% / 0fps**。
+                    // 「动没动」用 [MOVE_EPS]（≈7°/s，比噪声高 2~3 倍）判才是对的判据。
+                    if (moving || homing) requestDraw()
                 }
 
                 override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) = Unit
