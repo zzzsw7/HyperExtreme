@@ -1949,9 +1949,9 @@ internal object SpatialRenderer {
             lockHiddenForDesktop = true
         }
 
+        // 诊断模式（只画 L0）：走属性反射，别再起 `getprop` 子进程（启动期省一次 fork/exec）。
         l0Only = runCatching {
-            val v = Runtime.getRuntime().exec(arrayOf("getprop", "debug.hyperextreme.spatial_l0_only"))
-                .inputStream.bufferedReader().use { it.readText() }.trim()
+            val v = HookRuntime.systemProperty("debug.hyperextreme.spatial_l0_only").trim()
             v == "1" || v == "true"
         }.getOrDefault(false)
         if (l0Only) HookRuntime.log("SPATIAL 诊断模式：只画 L0")

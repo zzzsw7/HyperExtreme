@@ -265,9 +265,6 @@ class HookEntry : XposedModule() {
                 },
             )
         }
-        // 诊断（2026-10-22）：确认 SystemUI 进程里能否建 EGL / 跑 GL —— 空间壁纸架构的前提。
-        // 只读探针，不接入任何逻辑；日志前缀 GPUPROBE。
-        runCatching { GpuProbe.run("systemui") }
         // **壁纸进程重启监视**（2026-11-15）：miwallpaper 每次进程启动都会把 pid 写进
         // `debug.hyperextreme.wp_pid`（见 [markWallpaperProcess]）。这里比对 pid ——
         // 变了就说明我们的层全成了孤儿（父 leash 被销毁），经 provider 通知 App 自动关闭当前链。
@@ -278,29 +275,6 @@ class HookEntry : XposedModule() {
         // 实测 `Class.forName("com.miui.aod.AODView", 宿主loader)` 找不到
         // （AOD 的类由它自己的 classloader 加载，宿主 loader 看不见）。
         // 只打日志、不改行为；验证完连同 AodClockProbe.kt 一起删。
-        // GL 渲染探针（2026-10-22 验证完成）：已确认「自建 SurfaceControl + EGL + glClear + swapBuffers
-        // + reparent 到壁纸层」全链路可用，屏幕上能看到半透明洋红块。
-        // **平时保持关闭**，需要重验时把下面这行改成 true。
-        if (false) {
-            Thread {
-                val dm = android.content.res.Resources.getSystem().displayMetrics
-                if (GlLayerProbe.start(loader, dm.widthPixels, dm.heightPixels)) {
-                    Thread.sleep(20000)
-                    GlLayerProbe.stop()
-                }
-            }.apply { isDaemon = true }.start()
-        }
-        // 8 层渲染探针（2026-10-22 验证完成）：已确认「8 个 quad + 每层独立 MVP + 传感器参数
-        // + 合成 + 挂载」全部可用（屏幕上能看到网格状的 8 层叠加）。**平时关闭**。
-        if (false) {
-            Thread {
-                val dm = android.content.res.Resources.getSystem().displayMetrics
-                if (SpatialProbe.start(loader, dm.widthPixels, dm.heightPixels)) {
-                    Thread.sleep(25000)
-                    SpatialProbe.stop()
-                }
-            }.apply { isDaemon = true }.start()
-        }
         // 「空间壁纸 / 光栅 / Alive」三条渲染器开关轮询（2026-11-14 合并）：
         // 原来是三个常驻线程、每秒各唤醒一次；现在一条线程轮完三条链（见 [RendererPollers]）。
         // 上游 v1.1 在空间那条线程里接了 [Coexist] 的封面让路；本 fork 的让路信号走
