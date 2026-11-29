@@ -440,7 +440,7 @@ internal object SpatialOverlay {
         systemSubject = v
         systemSubjectParent = parent
         systemSubjectIndex = idx
-        HookRuntime.log("SPATIAL 景深 已摘掉系统主体（index=$idx，visibility=$systemSubjectVisibility）")
+        HookRuntime.vlog("SPATIAL 景深 已摘掉系统主体（index=$idx，visibility=$systemSubjectVisibility）")
         return true
     }
 
@@ -459,7 +459,7 @@ internal object SpatialOverlay {
         }.onFailure {
             HookRuntime.log("SPATIAL 景深 插回系统主体失败：${it.javaClass.simpleName}: ${it.message}")
         }
-        HookRuntime.log("SPATIAL 景深 系统主体已插回（index=$systemSubjectIndex）")
+        HookRuntime.vlog("SPATIAL 景深 系统主体已插回（index=$systemSubjectIndex）")
     }
 
     /**

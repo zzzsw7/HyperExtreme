@@ -1427,9 +1427,11 @@ internal object SpatialRenderer {
             return
         }
         // 诊断（2026-11-26）：端点值必须留痕，区分「早退 / 事务没生效 / MC 让路压回」。
+        // 2026-11-29：降级到「详细日志」—— 封面/歌词动画期间 alpha 在 0↔1 反复翻，
+        // 这两行会以 ~2 次/秒持续刷（实测 AOD 里 18 行/10s），是模块日志量的最大来源。
         if (a == currentAlpha) {
             if ((a < 0.01f || a > 0.99f) && musicYielded) {
-                HookRuntime.log(
+                HookRuntime.vlog(
                     "SPATIAL 设 alpha 被 MC 让路压回（目标 %.2f，当前 %.2f）"
                         .format(a, currentAlpha),
                 )
@@ -1437,7 +1439,7 @@ internal object SpatialRenderer {
             return
         }
         if (a < 0.01f || a > 0.99f) {
-            HookRuntime.log(
+            HookRuntime.vlog(
                 "SPATIAL 设 alpha：%.2f → %.2f（scs=${scs.size} musicYielded=$musicYielded）"
                     .format(currentAlpha, a),
             )
