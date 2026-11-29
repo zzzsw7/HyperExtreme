@@ -1,5 +1,8 @@
 package com.frederic22.hyperextreme.ui
 
+import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.compose.animation.Crossfade
@@ -29,6 +32,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +49,7 @@ import com.frederic22.hyperextreme.data.RasterControl
 import com.frederic22.hyperextreme.data.RasterFlag
 import com.frederic22.hyperextreme.data.RasterGroup
 import com.frederic22.hyperextreme.data.RasterStore
+import com.frederic22.hyperextreme.data.WallpaperProc
 import com.frederic22.hyperextreme.wallpaper.DynamicWallpaperPermission
 import com.frederic22.hyperextreme.wallpaper.RasterServiceTarget
 import com.frederic22.hyperextreme.wallpaper.RasterWallpaperService
@@ -61,7 +66,6 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
 import kotlin.math.roundToInt
 
 /**
@@ -75,7 +79,7 @@ import kotlin.math.roundToInt
  *
  * ## 进场定位（2026-11-03 用户要求）
  *
- * 已经有一套或多套搭配时，进页面**直接停在第一套**（`RasterStore.list` 按创建时间倒序
+ * 已经有一套或多套组合时，进页面**直接停在第一套**（`RasterStore.list` 按创建时间倒序
  * ⇒ 第一个 = 最新建的那套）；一套都没有才停在「新建」卡。
  * 为此首次扫描完成前不组合卡片流（用等高占位），否则会先露「新建」卡再跳走，闪一帧。
  *
@@ -83,7 +87,7 @@ import kotlin.math.roundToInt
  *
  * | 中间是什么 | 文案 | 态 |
  * |---|---|---|
- * | 新建卡 | 新搭配 | 主色可点，打开新建浮页 |
+ * | 新建卡 | 新组合 | 主色可点，打开新建浮页 |
  * | 当前使用中的组 | 正在使用 | 禁用（miuix 自带浅灰） |
  * | 其他组 | 应用 | 主色可点，写入 `MaskPrefs.rasterActiveId` |
  *
@@ -151,9 +155,12 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     // 首次扫描是否完成。**完成前不组合卡片流** —— 否则第一帧会先露出「新建」卡，
     // 扫描回来再跳到第一套，进页面能看到明显的一闪。
     var loaded by remember { mutableStateOf(false) }
-    var located by remember { mutableStateOf(false) }
+    // ⚠️ `located` 必须 **saveable**：Activity 重建（浮页在某些机型上会走一次）时
+    // remember 全丢 ⇒ 会重新定位第一套，就是用户看到的"关闭浮页跳到第一个"。
+    var located by rememberSaveable { mutableStateOf(false) }
     // 当前聚焦的 item 下标：0 = 新建卡，i+1 = groups[i]
-    var focused by remember { mutableIntStateOf(0) }
+    // saveable：Activity 重建时别丢定位（否则会重新定位第一套）。
+    var focused by rememberSaveable { mutableIntStateOf(0) }
     // 浮页：null = 新建；非 null = 编辑该组
     var sheetOpen by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<RasterGroup?>(null) }
@@ -173,17 +180,49 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     var shiftFromPage by remember { mutableIntStateOf(-1) }
     // 每次补位 +1：卡片流用它在**创建时**就把进度建成 0，避免晚一帧才归零（那一帧会闪）。
     var shiftToken by remember { mutableIntStateOf(0) }
-    // 「清除所有搭配」请求号（2026-11-07）：+1 交给卡片流播"全部缩小淡出 → 新建卡补位"。
+    // 「清除所有光栅壁纸组合」请求号（2026-11-07）：+1 交给卡片流播"全部缩小淡出 → 新建卡补位"。
     var clearSeq by remember { mutableIntStateOf(0) }
+    // 关闭编辑浮页时「保持当前列表顺序」（2026-11-13）：
+    // 编辑不改 `rasterGroupOrder`，但用户可能刚应用过某组（order 已置顶、页面列表还没动）。
+    // 若 reload 按持久化 order 重排，视口页号对应的组就换了 ⇒ 观感「跳到第一个」。
+    var keepOrderOnReload by rememberSaveable { mutableStateOf(false) }
 
     val prefs = remember { MaskPrefs(ctx) }
     // 「当前使用中的组」——空串 = 一套都没应用。
     var activeId by remember { mutableStateOf(prefs.rasterActiveId) }
 
+    // **外部关闭的回灌**（2026-11-15）：换壁纸 / 壁纸进程重启会在**本进程的另一条路径**里
+    // 清掉 `raster_active_id`（provider 的自动关闭），页面收不到 ⇒ 卡片一直显示「已应用」、
+    // 按钮还是「取消应用」，必须退出重进才刷新。监听 prefs 把本地状态跟上去。
+    // 服务模式不写这个键（真值在壁纸进程），那条链仍由 `ON_RESUME` 的 `serviceRunning` 负责。
+    val uiHandler = remember { Handler(Looper.getMainLooper()) }
+    DisposableEffect(Unit) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == MaskPrefs.KEY_RASTER_ACTIVE) {
+                val next = prefs.rasterActiveId
+                uiHandler.post { if (activeId != next) activeId = next }
+            }
+        }
+        prefs.registerListener(listener)
+        onDispose { prefs.unregisterListener(listener) }
+    }
+
     LaunchedEffect(reload) {
         // 顺序**持久化**在 `rasterGroupOrder` 里（2026-11-05）：应用 / 新建时把 id 提到最前，
-        // 关闭应用**不动它** —— 以前是加载时按 activeId 临时排序，一关就跳回原来的位置。
-        val list = withContext(Dispatchers.IO) { RasterStore.list(ctx, prefs.rasterGroupOrder) }
+        // 关闭应用**不动它**。
+        //
+        // ⚠️ 2026-11-13（v1.22.86）：**编辑浮页关闭时不能按持久化 order 重排** ——
+        // 用户可能刚应用过某组（order 已把它提到最前、但页面列表还没动），
+        // 一关浮页就重排 ⇒ 视口页号对应的组换了，观感就是「跳到第一个」。
+        // 编辑流程改用**当前列表顺序**（等价于"顺序不变"）；只有新建流程仍用持久化 order
+        //（新组要出现在第一位），首次进页面也用持久化 order。
+        val order = if (keepOrderOnReload) {
+            keepOrderOnReload = false
+            groups.map { it.id }
+        } else {
+            prefs.rasterGroupOrder
+        }
+        val list = withContext(Dispatchers.IO) { RasterStore.list(ctx, order) }
         // 指向的组已经不存在（被删 / 目录损坏）⇒ 清掉指针并关渲染器，不留幽灵状态：
         // 否则 SystemUI 里那条链会抱着一个读不到图的 key 一直画黑屏。
         var active = prefs.rasterActiveId
@@ -196,11 +235,11 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
             activeId = ""
         }
         groups = list
-        // 进页面定位（2026-11-03 用户要求）：有组就停在**第一套**，一套都没有才停在「新建」卡。
-        // 配合上面的排序，第一套 = 正在应用的那套（没有应用的组时 = 最新建的那套）。
-        // ⚠️ 必须和 `loaded` 在同一个快照里写完：`GroupCarousel` 是在 `loaded` 之后才组合的，
-        // 它用 `initialFirstVisibleItemIndex` 建 LazyListState —— 晚一帧就会出现「新建卡滑走」。
         if (!located) {
+            // 首次组合（= 进页面 / Activity 重建）：有组就停在**第一套**。
+            // 配合持久化 order，第一套 = 正在应用的那套（没有应用的组时 = 最新建的那套）。
+            // ⚠️ 必须和 `loaded` 在同一个快照里写完：卡片流是在 `loaded` 之后才组合的，
+            // 它用 `initialFirstVisibleItemIndex` 建 LazyListState —— 晚一帧就会出现「新建卡滑走」。
             located = true
             focused = if (groups.isEmpty()) 0 else 1
         }
@@ -235,7 +274,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     var maxAngle by remember { mutableIntStateOf(prefs.rasterMaxAngle) }
     // 「停顿时就近归位」（默认开）：关掉后可以停在两张之间不动。
     var settle by remember { mutableStateOf(prefs.rasterSettle) }
-    // 「过渡效果」四档（0 默认 / 1 条纹玻璃 / 2 磨砂玻璃 / 3 条纹玻璃·扭曲）：擦除带里叠哪种玻璃。
+    // 「过渡效果」五档（0 默认 / 1 条纹 / 2 磨砂 / 3 扭曲 / 4 细线）：擦除带里叠哪种玻璃。
     var transitionChoice by remember { mutableIntStateOf(prefs.rasterTransition) }
 
     // ───────────── 系统壁纸服务模式（2026-11-04）─────────────
@@ -261,7 +300,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     }
     var showMountWarn by remember { mutableStateOf(false) }
     var noMoreWarn by remember { mutableStateOf(false) }
-    // 「删除所有搭配」确认框。
+    // 「请确认」确认框。
     var showClearAll by remember { mutableStateOf(false) }
     // 功能冲突（2026-11-04）：视差 / 空间任一在跑时不许应用。
     var showConflict by remember { mutableStateOf(false) }
@@ -309,25 +348,15 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     }
 
     /**
-     * 把某一套设为「正在使用」，按挂载模式走两条完全不同的路。
+     * 把某一套设为「正在使用」 —— **真正的注入**，按挂载模式走两条完全不同的路。
      *
      * * **LSPosed**：写 prefs 指针 + 推系统属性（渲染器每秒轮询一次）。
      * * **系统壁纸服务**：写**独立**的 target 文件 + 拉起系统页；**绝不推属性**
      *   （推了 hook 链也会画，同一张图被渲染两遍）。
+     *
+     * 入口请走 [applyGroup]（它先过一道「壁纸进程可注入」的闸门）。
      */
-    fun applyGroup(g: RasterGroup) {
-        // 服务模式**不早退**：即使 id 没变也要重新写 target + 拉起系统页
-        //（用户可能刚从系统页把壁纸换回去了，这时点「跳转系统页」必须能重来）。
-        if (mountMode != RASTER_MOUNT_SERVICE && g.id == activeId) return
-        // **功能冲突检测**（2026-11-04 用户要求，三侧统一）：
-        // 视差 / 空间任一在跑就不许应用 —— 三条链都靠"压住系统壁纸"工作，同时开会互相盖。
-        // 弹窗复用 `FeatureConflictDialog`，正文里的名字取实际在跑的那条。
-        val other = WallpaperConflict.running(ctx, state, WallpaperChain.RASTER)
-        if (other != null) {
-            conflictOther = other
-            showConflict = true
-            return
-        }
+    fun applyGroupNow(g: RasterGroup) {
         haptic()
         if (mountMode == RASTER_MOUNT_SERVICE) {
             // **服务模式只写 target 文件**（真值在壁纸进程），不落 `prefs.rasterActiveId`。
@@ -353,14 +382,17 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
             }
             RasterServiceTarget.write(
                 ctx, g.id, prefs.rasterMaxAngle, prefs.rasterTransition, prefs.rasterSettle,
+                g.mirror,
             )
             SpatialServiceMode.openPicker(ctx, RasterWallpaperService::class.java)
             Toast.makeText(ctx, "请在系统服务页设置生效范围", Toast.LENGTH_LONG).show()
         } else {
             // 景深开关随「应用」一起下发（生效中改它只写 prefs，下一次应用才生效 —— 与空间壁纸同语义）。
+            // 「左右镜像展示」是组级属性 ⇒ 跟着这一组一起推（2026-11-13）。
             RasterFlag.push(
                 true, g.id, prefs.rasterScope, prefs.rasterLockDepth,
                 prefs.rasterMaxAngle, prefs.rasterTransition, prefs.rasterSettle,
+                g.mirror,
             )
             // 记「壁纸基准」（2026-11-05）：aod 侧的换壁纸检测拿它当比对值，判据一变就无条件关闭
             // 光栅壁纸。判据要读模板文件 ⇒ 放后台、不阻塞点按；算不出来就留空 —— hook 侧会
@@ -383,6 +415,33 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     }
 
     /**
+     * 「应用」的入口（2026-11-15）。
+     *
+     * 1. 服务模式**不早退**：即使 id 没变也要重新写 target + 拉起系统页
+     *    （用户可能刚从系统页把壁纸换回去了，这时点「跳转系统页」必须能重来）；
+     *    那条链不碰 miwallpaper 的 leash，不需要等重载。
+     * 2. **功能冲突检测**（2026-11-04 用户要求，三侧统一）：视差 / 空间任一在跑就不许应用 ——
+     *    三条链都靠"压住系统壁纸"工作，同时开会互相盖。
+     * 3. LSPosed 链：先确认壁纸进程可注入 —— 关闭光栅不会杀进程，但**关闭空间 / Alive 会**
+     *    （400ms 后的一刀）。撞上那个窗口推属性 = 新层刚挂上就被父 leash 带走，而光栅渲染器
+     *    **没有** leash 自检，不会自愈。
+     */
+    fun applyGroup(g: RasterGroup) {
+        if (mountMode != RASTER_MOUNT_SERVICE && g.id == activeId) return
+        val other = WallpaperConflict.running(ctx, state, WallpaperChain.RASTER)
+        if (other != null) {
+            conflictOther = other
+            showConflict = true
+            return
+        }
+        if (mountMode == RASTER_MOUNT_SERVICE) {
+            applyGroupNow(g)
+        } else {
+            WallpaperProc.applyWhenReady(ctx) { applyGroupNow(g) }
+        }
+    }
+
+    /**
      * 「过渡效果 / 停顿时就近归位」**生效中实时下发**（2026-11-07 用户定）。
      *
      * 两项都是纯渲染参数：不动 active / key / 图，不重建渲染器，也不重载纹理。
@@ -394,16 +453,19 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
      * 渲染侧实时通道不读它。
      */
     fun pushRealtime(transition: Int, settleOn: Boolean) {
+        // 「左右镜像展示」是组级属性、实时通道不读它，但推属性/target 时必须**带上当前在跑那一组的值**，
+        // 否则会被默认值（开）覆盖，下次重启渲染器时归位点就漂了（2026-11-13）。
+        val runningMirror = groups.firstOrNull { it.id == inUseId }?.mirror ?: true
         if (mountMode == RASTER_MOUNT_SERVICE) {
             if (serviceRunning && serviceTargetId.isNotEmpty()) {
                 RasterServiceTarget.write(
-                    ctx, serviceTargetId, prefs.rasterMaxAngle, transition, settleOn,
+                    ctx, serviceTargetId, prefs.rasterMaxAngle, transition, settleOn, runningMirror,
                 )
             }
         } else if (inUseId.isNotEmpty()) {
             RasterFlag.push(
                 true, inUseId, prefs.rasterScope, prefs.rasterLockDepth,
-                prefs.rasterMaxAngle, transition, settleOn,
+                prefs.rasterMaxAngle, transition, settleOn, runningMirror,
             )
         }
     }
@@ -496,7 +558,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     }
 
     /**
-     * 「清除所有搭配」的动画收尾（2026-11-07）：卡片流播完 200ms 缩小淡出后回调这里。
+     * 「清除所有光栅壁纸组合」的动画收尾（2026-11-07）：卡片流播完 200ms 缩小淡出后回调这里。
      *
      * **这一帧同步清空列表** —— 新建卡的补位进度就是按 `groups` 变空的那一帧创建的，
      * 先删盘再清会看到它先瞬移到中间、再滑回来。
@@ -513,7 +575,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         scope.launch {
             val n = withContext(Dispatchers.IO) { RasterStore.deleteAll(ctx) }
             reload++
-            Toast.makeText(ctx, "已清除 $n 项搭配", Toast.LENGTH_SHORT).show()
+            Toast.makeText(ctx, "已清除 $n 项组合", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -543,8 +605,18 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         Spacer(Modifier.height(BLOCK_GAP))
 
         if (loaded) {
+            // 状态胶囊在**每张卡内部**（`CoverItem.badge`，2026-11-13）：随卡片移动、一直显示。
+            // 每张卡自己一个 backdrop（磨自己的封面），页面不再建共用的 —— 否则胶囊会被画进 backdrop。
             CoverCarousel(
-                items = groups.map { CoverItem(it.id, it.coverFile) },
+                items = groups.map { g ->
+                    // 不足 3 张时渲染层强制镜像 ⇒ 胶囊按**实际生效值**显示。
+                    val mirrorOn = g.items.size < 3 || g.mirror
+                    CoverItem(
+                        id = g.id,
+                        cover = g.coverFile,
+                        badge = "${g.items.size}张 镜像${if (mirrorOn) "开" else "关"}",
+                    )
+                },
                 initialPage = if (groups.isEmpty()) 0 else 1,
                 // 高亮「正在渲染的那一组」：服务模式看 target 真值，不再看"点过跳转"的指针。
                 activeId = inUseId,
@@ -582,7 +654,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                     }
                 },
                 onDeleteSettled = { commitDelete() },
-                // 「清除所有搭配」：卡片流负责让所有非新建卡缩小淡出、播完在这一帧回调。
+                // 「清除所有光栅壁纸组合」：卡片流负责让所有非新建卡缩小淡出、播完在这一帧回调。
                 onClearSettled = { commitClearAll() },
             )
         } else {
@@ -596,7 +668,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         Spacer(Modifier.height(BLOCK_GAP - pagerPadding))
 
         // 卡片下方的主操作按钮（2026-11-03）：四态 ——
-        //   新建卡「新搭配」/ LSPosed 当前组「取消应用」/ LSPosed 其余组「应用」/
+        //   新建卡「新组合」/ LSPosed 当前组「取消应用」/ LSPosed 其余组「应用」/
         //   **服务模式未运行「跳转系统页」/ 服务模式运行中「恢复默认」**（2026-11-04 用户定）。
         // 2026-11-03 晚：「老老实实圆角矩形」—— 宽 = 中间卡片的 5/6，
         // 圆角 / 高度 / 内边距 / 字号全部用 miuix 默认值（不再自己拧）。
@@ -607,7 +679,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
             // 不能只看 id 指针 —— 用户可能从系统壁纸页把壁纸换回去了。
             val secondary = if (serviceMode) serviceRunning else isActive
             val label = when {
-                selected == null -> "新搭配"
+                selected == null -> "新组合"
                 serviceMode -> if (serviceRunning) "恢复默认" else "跳转系统页"
                 // 「正在使用」改成可点的「取消应用」（用户 2026-11-03）。
                 isActive -> "取消应用"
@@ -649,7 +721,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                 //   —— 必须在 modifier 上把宽度卡死（用户 2026-11-03 连着两次问"怎么还这么宽"）。
                 modifier = Modifier.width(buttonWidth),
                 // 高度 / 圆角 / 内边距全走 miuix 默认。
-                // 默认 `buttonColors()` 是**次级灰**；「新搭配 / 应用」要的是提示色（primary 蓝）。
+                // 默认 `buttonColors()` 是**次级灰**；「新组合 / 应用」要的是提示色（primary 蓝）。
                 colors = ButtonDefaults.buttonColorsPrimary(
                     color = bg,
                     disabledColor = bg,
@@ -728,7 +800,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                 },
             )
             SwitchRow(
-                title = "启用光栅壁纸锁屏景深",
+                title = "光栅壁纸锁屏景深",
                 checked = lockDepth,
                 enabled = mountMode == RASTER_MOUNT_LSPOSED,
                 onCheckedChange = { on ->
@@ -802,13 +874,18 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                     // ⚠️ 重写 target 会触发 FileObserver，但实时通道只比 transition/settle，
                     //    值没变就不会归位、也不会把 panDeg 应用上去。
                     if (serviceRunning && serviceTargetId.isNotEmpty()) {
-                        RasterServiceTarget.write(ctx, serviceTargetId, maxAngle, transitionChoice, settle)
+                        // 角度与「左右镜像展示」一起重写：target 是整份配置快照，不能只写角度
+                        // 把 mirror 冲成默认值。
+                        val runningMirror = groups.firstOrNull { it.id == serviceTargetId }?.mirror ?: true
+                        RasterServiceTarget.write(
+                            ctx, serviceTargetId, maxAngle, transitionChoice, settle, runningMirror,
+                        )
                     }
                 },
             )
         }
 
-        // 「清除所有搭配」独立成一张卡 + 语义红 + 无箭头（照空间壁纸「清除所有深度缓存」的样式）。
+        // 「清除所有光栅壁纸组合」独立成一张卡 + 语义红 + 无箭头（照空间壁纸「清除所有空间壁纸及缓存」的样式）。
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -817,7 +894,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
             insideMargin = PaddingValues(0.dp),
         ) {
             BasicComponent(
-                title = "清除所有搭配",
+                title = "清除所有光栅壁纸组合",
                 summary = null,
                 titleColor = BasicComponentColors(
                     color = MiuixTheme.colorScheme.error,
@@ -837,6 +914,10 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         group = editing,
         autoPick = autoPick,
         onDismiss = {
+            // 关闭浮页（2026-11-13）：
+            // * **编辑**（editing != null）⇒ reload **保持当前列表顺序**，列表不重排、视野不动；
+            // * **新建**（editing == null）⇒ 仍用持久化 order，新组出现在第一位。
+            keepOrderOnReload = editing != null
             sheetOpen = false
             editing = null
             autoPick = false
@@ -851,24 +932,24 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         onConfirm = { pendingDelete?.let { deleteGroup(it) } },
     )
 
-    // 「删除所有搭配」确认（2026-11-03）：正文前半句固定，**后缀按实际运行态分三档**
-    // （2026-11-04 用户要求，句式照空间壁纸页的「清除所有深度缓存」）。
+    // 「请确认」确认（2026-11-03）：正文前半句固定，**后缀按实际运行态分三档**
+    // （2026-11-04 用户要求，句式照空间壁纸页的「清除所有空间壁纸及缓存」）。
     // 判据用**实际运行态**（serviceRunning 优先），与下面 onConfirm 的动作保持同一口径。
     RasterClearAllDialog(
         show = showClearAll,
         summary = when {
-            serviceRunning -> "所有搭配内的图片缓存将被删除。当前光栅壁纸正在运行，" +
+            serviceRunning -> "所有光栅壁纸组合内的图片缓存将被清除。当前光栅壁纸正在运行，" +
                 "点击“清除”后将自动恢复到系统默认壁纸。"
-            inUseId.isNotEmpty() -> "所有搭配内的图片缓存将被删除。当前光栅壁纸正在运行，" +
+            inUseId.isNotEmpty() -> "所有光栅壁纸组合内的图片缓存将被清除。当前光栅壁纸正在运行，" +
                 "点击“清除”后将自动关闭替换。"
-            else -> "所有搭配内的图片缓存将被删除。"
+            else -> "所有光栅壁纸组合内的图片缓存将被清除。"
         },
         onDismissRequest = { showClearAll = false },
         onConfirm = {
             showClearAll = false
             scope.launch {
                 // **先停再删**：服务模式运行中，壁纸进程还在读 `files/raster/<id>`，
-                // 直接删会让它读到空目录 → 黑屏。与空间壁纸页「清除所有深度缓存」同一条承诺。
+                // 直接删会让它读到空目录 → 黑屏。与空间壁纸页「清除所有空间壁纸及缓存」同一条承诺。
                 if (serviceRunning) {
                     withContext(Dispatchers.IO) {
                         SpatialServiceMode.disable(ctx) { RasterServiceTarget.clear(it) }
@@ -927,11 +1008,11 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
 }
 
 /**
- * 「删除此搭配？」确认框（2026-11-03）。
+ * 「删除此组合？」确认框（2026-11-03）。
  *
  * 标题 / 正文 / 按钮语义由用户定死：
- * * 标题「删除此搭配？」
- * * 正文「搭配内的图片缓存将被删除」
+ * * 标题「删除此组合？」
+ * * 正文「组合内的图片缓存将被删除」
  * * 取消 / 确认两个键，**确认键用 miuix 警示主题色**（`colorScheme.error` 底 + `onError` 字）
  *
  * 结构照 [FeatureConflictDialog]：正文走 `WindowDialog` 的 `summary`（官方正文位），
@@ -943,9 +1024,9 @@ private fun DeleteRasterDialog(
     onDismissRequest: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    WindowDialog(
-        title = "删除此搭配？",
-        summary = "搭配内的图片缓存将被删除",
+    AppGlassDialog(
+        title = "删除此组合？",
+        summary = "组合内的图片缓存将被删除",
         show = show,
         onDismissRequest = onDismissRequest,
     ) {
@@ -978,10 +1059,10 @@ private fun DeleteRasterDialog(
 }
 
 /**
- * 「删除所有搭配？」确认框（2026-11-03，用户给定文案）。
+ * 「请确认」确认框（2026-11-03，用户给定文案）。
  *
- * * 标题「删除所有搭配？」
- * * 正文「所有搭配内的图片缓存将被删除」
+ * * 标题「请确认」
+ * * 正文「所有光栅壁纸组合内的图片缓存将被清除」
  * * 取消 / 确认，确认键用 miuix 警示色
  *
  * 结构与 [DeleteRasterDialog] 一致。
@@ -993,8 +1074,8 @@ private fun RasterClearAllDialog(
     onDismissRequest: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    WindowDialog(
-        title = "删除所有搭配？",
+    AppGlassDialog(
+        title = "请确认",
         summary = summary,
         show = show,
         onDismissRequest = onDismissRequest,
@@ -1015,7 +1096,7 @@ private fun RasterClearAllDialog(
                 )
                 Spacer(Modifier.width(20.dp))
                 TextButtonLike(
-                    text = "确认",
+                    text = "清除",
                     danger = true,
                     onClick = {
                         onConfirm()
@@ -1039,9 +1120,15 @@ private const val RASTER_MOUNT_SERVICE = MaskPrefs.RASTER_MOUNT_SERVICE
 /** 「光栅壁纸生效范围」的选项（锁屏 / 桌面 / 全局）。 */
 private val RASTER_SCOPE_LABELS = listOf("锁屏", "桌面", "全局")
 
-/** 「过渡效果」四档：0 默认 / 1 条纹 / 2 磨砂 / 3 条纹（扭曲变形）。 */
-private val RASTER_TRANSITION_LABELS = listOf("默认", "条纹玻璃", "磨砂玻璃", "条纹玻璃（扭曲变形）")
+/** 「过渡效果」五档：0 默认 / 1 条纹 / 2 磨砂 / 3 条纹（扭曲变形）/ 4 细线玻璃。 */
+private val RASTER_TRANSITION_LABELS =
+    listOf("默认", "条纹玻璃", "磨砂玻璃", "条纹玻璃（扭曲变形）", "细线玻璃")
 
 /** 取值 → 文案；越界时回退到默认档（锁屏），绝不抛。与空间壁纸页同名同语义。 */
 private fun scopeLabel(v: Int): String =
     RASTER_SCOPE_LABELS.getOrElse(v) { RASTER_SCOPE_LABELS[0] }
+
+/**
+ * 状态胶囊已移到 `CoverItem.badge` + `RasterCardParts.CoverBadge`（2026-11-13）：
+ * 每张卡自己一条、随卡片移动，不再做成页面级浮动层。
+ */

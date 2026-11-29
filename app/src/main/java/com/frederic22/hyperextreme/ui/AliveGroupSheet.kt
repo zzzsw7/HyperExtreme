@@ -50,6 +50,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.R
 import com.frederic22.hyperextreme.aicr.AicrVision
@@ -70,10 +71,9 @@ import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.LocalDismissState
-import top.yukonga.miuix.kmp.window.WindowDialog
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowBottomSheet
+import top.yukonga.miuix.kmp.glass.GlassBottomSheet
 
 /** 槽位尺寸 = 卡片流中间态卡片的 80%（与光栅浮页 `SLOT_SCALE` 同一个值）。 */
 private const val ALIVE_SLOT_SCALE = 0.8f
@@ -84,7 +84,7 @@ private val ALIVE_SLOT_GAP = 12.dp
 /** 息屏样式的下拉选项（下标即 [AliveStore.STYLE_QIHANG] / [AliveStore.STYLE_LIUGUANG]）。 */
 private val ALIVE_STYLE_LABELS = listOf("启航", "留光")
 
-/** 卡片圆角（与光栅浮页槽位一致）。 */
+/** 「参数调整卡」的圆角（miuix 功能卡标准 16dp；图片槽位另有自己的口径，见 [AliveSlot]）。 */
 private val ALIVE_CARD_RADIUS = 16.dp
 
 /**
@@ -144,6 +144,14 @@ internal fun AliveGroupSheet(
     var maskBusy by remember { mutableStateOf(false) }
     /** 等用户确认「尺寸与壁纸不一致」的那次导入（照光栅同一套流程）。 */
     var pendingMask by remember { mutableStateOf<Triple<AliveItem, Uri, RasterStore.SubjectProbe>?>(null) }
+    /**
+     * `close()` 的幂等守卫（2026-11-18）。
+     *
+     * 遮罩 tap 和下滑拖拽两套手势都可能在一次关闭里触发 `onDismissRequest`（光栅那边
+     * 因此误删过整组）。这边虽然用 `isNew` 参数（快照）判断、二次调用只会重复 `rollback`，
+     * 仍然加一层守卫，避免草稿被回滚两次。
+     */
+    var closed by remember { mutableStateOf(false) }
 
     LaunchedEffect(show, group?.id) {
         if (!show) return@LaunchedEffect
@@ -152,6 +160,7 @@ internal fun AliveGroupSheet(
         draft = AliveStore.Draft(g)
         working = g
         runningTask = null
+        closed = false
     }
 
     // 三个槽的封面：**按文件路径分槽判定**，只有真的换了图才重解码。
@@ -277,15 +286,15 @@ internal fun AliveGroupSheet(
         }
     }
 
-    val lockPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { handlePick(AliveStore.Slot.LOCK, it) }
-    val deskPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { handlePick(AliveStore.Slot.DESKTOP, it) }
-    val aodPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { handlePick(AliveStore.Slot.AOD, it) }
+    val lockPicker = rememberLauncherForActivityResult(ImagePick.One()) { r ->
+        handlePick(AliveStore.Slot.LOCK, ImagePick.consume(ctx, r).firstOrNull())
+    }
+    val deskPicker = rememberLauncherForActivityResult(ImagePick.One()) { r ->
+        handlePick(AliveStore.Slot.DESKTOP, ImagePick.consume(ctx, r).firstOrNull())
+    }
+    val aodPicker = rememberLauncherForActivityResult(ImagePick.One()) { r ->
+        handlePick(AliveStore.Slot.AOD, ImagePick.consume(ctx, r).firstOrNull())
+    }
 
     /**
      * 遮罩 / 主体导入（只对锁屏那张）。
@@ -320,10 +329,9 @@ internal fun AliveGroupSheet(
      * 3. 落盘：主体直接缩放到锁屏图尺寸；**遮罩走 `MaskComposer.compose` 合成成主体**
      *    （黑→透明、白→保留），与光栅 `applySubject` 是同一套算法。
      */
-    val maskPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val maskPicker = rememberLauncherForActivityResult(ImagePick.One()) { r ->
+        val uri = ImagePick.consume(ctx, r).firstOrNull()
+            ?: return@rememberLauncherForActivityResult
         val g = working ?: return@rememberLauncherForActivityResult
         scope.launch {
             maskBusy = true
@@ -391,6 +399,8 @@ internal fun AliveGroupSheet(
      * 应该像光栅一样更改要点击右上角确认才生效」。
      */
     fun close() {
+        if (closed) return
+        closed = true
         val d = draft
         val g = working
         if (isNew) {
@@ -444,10 +454,18 @@ internal fun AliveGroupSheet(
         onDismiss()
     }
 
-    WindowBottomSheet(
-        show = show,
-        title = if (isNew) "新建Alive壁纸" else "编辑Alive壁纸",
+    // 玻璃浮页（miuix 0.9.5）：窗口级 WindowBottomSheet → 同层级 GlassBottomSheet。
+    // ⚠️ 它是 overlay（`renderInRootScaffold = true`），必须活在 Scaffold 子树内
+    //（本函数由 AliveWallpaperPage 在页面 content 里调）；采样层见 [LocalPageBackdrop]。
+    GlassBottomSheet(
         onDismissRequest = { close() },
+        show = show,
+        backdrop = LocalPageBackdrop.current,
+        title = if (isNew) "新建Alive壁纸组合" else "编辑Alive壁纸组合",
+        // **横向 24dp**（beta01 的观感，2026-11-25 用户要求恢复）：
+        // rc01 把 `GlassBottomSheet` 的默认内边距抽成 `GlassBottomSheetDefaults.InsideMargin`
+        // 并砍到 12dp ⇒ 卡片流贴边。写死旧值，不跟上游默认。
+        insideMargin = DpSize(24.dp, 0.dp),
         startAction = {
             IconButton(onClick = { haptic(); close() }) {
                 AliveSheetIcon(AliveIconKind.Close, "关闭")
@@ -458,7 +476,10 @@ internal fun AliveGroupSheet(
                 AliveSheetIcon(AliveIconKind.Check, "完成")
             }
         },
-    ) {
+    ) { innerPadding ->
+        // ⚠️ rc01（2026-11-25）起 `GlassBottomSheet` 的标题栏是**覆盖式**（内部固定
+        // `overlayHeader = true`）：`PaddingValues` 的 top = 实测 header 高度，内容必须自己吃
+        //（见下面 Column 的 `.padding(innerPadding)`），否则卡片流会顶到标题栏下面。
         val g = working
         val idle = runningTask == null && !importing && !generating && !maskBusy
         val hasSubject = g?.lockSubject != null
@@ -467,6 +488,8 @@ internal fun AliveGroupSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                // 覆盖式标题栏留出的 top（rc01 起必须吃，见上面 lambda 的说明）。
+                .padding(innerPadding)
                 .padding(bottom = NavBarBottomGap),
         ) {
             // ── 三张卡 ──（尺寸 / 间距与光栅浮页的槽位逐值一致：0.45×0.8 屏宽、12dp 间距）
@@ -564,7 +587,7 @@ internal fun AliveGroupSheet(
 
             // 「尺寸与壁纸不一致」（照光栅同一条文案与交互）
             val pm = pendingMask
-            WindowDialog(
+            AppGlassDialog(
                 title = "尺寸与壁纸不一致",
                 summary = if (pm == null) "" else {
                     val what = if (pm.third.kind == RasterStore.SubjectKind.MASK) "遮罩" else "主体"
@@ -580,15 +603,19 @@ internal fun AliveGroupSheet(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    TextButton(
+                    // 与光栅 / 遮罩页的尺寸弹窗逐字一致：统一走 [TextButtonLike]
+                    // （miuix TextButton + textButtonColors 会渲染成"取消纯文字 / 确定灰底"的错位观感）。
+                    TextButtonLike(
                         text = "取消",
                         onClick = {
                             pendingMask = null
                             dismissState?.invoke()
                         },
                     )
-                    TextButton(
+                    Spacer(Modifier.width(20.dp))
+                    TextButtonLike(
                         text = "确定",
+                        primary = true,
                         onClick = {
                             val p = pm
                             pendingMask = null
@@ -615,7 +642,7 @@ internal fun AliveGroupSheet(
                     // 不加 horizontal 内边距：要和上面卡片流的第一张卡左对齐
                     .padding(top = 12.dp)
                     .squircleClip(ALIVE_CARD_RADIUS)
-                    .background(MiuixTheme.colorScheme.secondaryVariant),
+                    .background(rememberGlassCardSurface()),
             ) {
                 // ① 息屏样式：下拉，无 summary
                 AliveStyleRow(
@@ -828,7 +855,7 @@ private fun AliveStyleRow(
         )
     }
 
-    WindowDialog(
+    AppGlassDialog(
         title = title,
         show = pickerOpen,
         onDismissRequest = { pickerOpen = false },
@@ -917,6 +944,15 @@ private fun AliveSlot(
     onClick: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    // 缩略图圆角 = 系统屏幕圆角 × 卡宽比（2026-11-27，与卡片流 / 光栅槽位同一口径）。
+    // 不是固定 16dp：卡片是「缩小的一屏」，换台圆角不同的设备必须跟着走。
+    val slotDensity = LocalDensity.current
+    val screen = rememberScreenSizePx()
+    val slotRadiusPx = rememberCardRadiusPx(
+        with(slotDensity) { width.toPx() },
+        screen.width.toFloat(),
+    )
+    val slotRadius: Dp = with(slotDensity) { slotRadiusPx.toDp() }
     // 徽标淡出（点击后 150ms 才真的清数据，让缩放/淡出播完 —— 与光栅同一条动画）
     var removing by remember(bitmap) { mutableStateOf(false) }
     val badge by androidx.compose.animation.core.animateFloatAsState(
@@ -934,7 +970,7 @@ private fun AliveSlot(
             Box(
                 modifier = Modifier
                     .size(width, height)
-                    .squircleClip(ALIVE_CARD_RADIUS)
+                    .squircleClip(slotRadius)
                     // 内描边：与光栅 `SlotCard` 同一条（1dp 纯黑 alpha 0.1，画在内容之上）。
                     // `squircleStroke` 必须在 `squircleClip` 之后 —— 它用 `onDrawWithContent`
                     // 先画内容再描边，所以图片铺满时也盖不掉（2026-11-09 用户要求补齐）。
@@ -945,7 +981,7 @@ private fun AliveSlot(
                     .then(
                         if (bitmap != null) {
                             Modifier.squircleStroke(
-                                { CARD_STROKE_WIDTH }, { CARD_STROKE }, ALIVE_CARD_RADIUS,
+                                { CARD_STROKE_WIDTH }, { CARD_STROKE }, slotRadius,
                             )
                         } else {
                             Modifier
@@ -966,9 +1002,11 @@ private fun AliveSlot(
                         NewCard(
                             cardW = width,
                             cardH = height,
-                            radius = ALIVE_CARD_RADIUS,
+                            radius = slotRadius,
                             modifier = Modifier,
-                            surface = rememberCardSurface(),
+                            surface = rememberGlassCardSurface(),
+                            // 玻璃浮页里的新建卡才加边（见 NEW_CARD_STROKE 的说明）。
+                            stroke = NEW_CARD_STROKE,
                             enabled = enabled,
                             // 不可点（AOD 跟随锁屏 / 桌面跟着锁屏）时把加号淡出
                             hideAddWhenDisabled = true,
@@ -1047,7 +1085,11 @@ private fun AliveDepthButton(
         onClick = onClick,
         modifier = modifier,
         enabled = enabled,
-        colors = ButtonDefaults.buttonColors(contentColor = tint),
+        // 玻璃浮页：容器色换成 tonal（onBackground 6%/14%），内容色保留 tint。
+        colors = ButtonDefaults.buttonColors(
+            color = rememberGlassCardSurface(),
+            contentColor = tint,
+        ),
     ) {
         Text(
             text = if (running) "处理中…" else text,

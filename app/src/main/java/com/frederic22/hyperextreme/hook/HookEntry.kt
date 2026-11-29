@@ -95,6 +95,10 @@ class HookEntry : XposedModule() {
             return
         }
         if (param.packageName == WALLPAPER_PACKAGE) {
+            // **进程代际标记**（2026-11-15）：放在所有 hook 之前 —— 即使下面的探针一个都没装上，
+            // 「壁纸进程重启」这件事也必须能被 SystemUI 侧的 [WallpaperProcWatch] 看见
+            // （它靠 pid 变化触发"当前链自动关闭"）。
+            runCatching { markWallpaperProcess() }
             // 【只读探针】miwallpaper「是否同一张壁纸」判定（2026-10-21）。
             // 只打印、不修改任何返回值；用途见 WallpaperProbe 类注释。
             HookRuntime.log("miwallpaper 包就绪：安装探针 + 视差覆盖桌面（动画抑制）")
@@ -103,6 +107,9 @@ class HookEntry : XposedModule() {
             // 空间壁纸：把系统壁纸的**真实 alpha** 桥给 SystemUI（解锁淡出不猜时长）。
             // 真值来源 = `UniversalWallpaper$UniversalEngine#h(float, SurfaceControl)` 里的 setAlpha。
             guard("空间壁纸-壁纸alpha") { SpatialWallpaperAlpha.install(this, param.classLoader) }
+            // **关掉系统对壁纸 leash 的 zoom-out**（2026-11-15）：它只缩放我们这些 leash 子层，
+            // 系统壁纸自己有 `Wallpaper Transform wrapper` 补偿 ⇒ 真机「进桌面时有轻微摆动缩放」。
+            guard("壁纸 zoom-off") { WallpaperZoomOff.install(this, param.classLoader) }
             return
         }
         if (param.packageName == AICR_PACKAGE) {
@@ -152,7 +159,7 @@ class HookEntry : XposedModule() {
             .getOrNull() == KEYGUARD_EDITOR_PROCESS
 
     /**
-     * `com.android.systemui` 侧的链之一：让锁屏长按浮出的「自定义锁屏」按钮压在下沉的通知之上（本进程另有 `LockScreenTone` / `ParallaxBg` / `RecentsStatusBar` 三条独立链，互不依赖）。
+     * `com.android.systemui` 侧的链之一：让锁屏长按浮出的「自定义锁屏」按钮压在下沉的通知之上（本进程另有 `LockScreenTone` / `ParallaxBg` 两条独立链，互不依赖）。
      *
      * 跟"替换模板文件"那条链完全无关（作用域 2026-09-28 扩到 SystemUI 就是为了它），
      * 具体怎么做见 [LockScreenButton]。六处 hook 各司其职：
@@ -170,13 +177,102 @@ class HookEntry : XposedModule() {
     private fun installSystemUiHooks(loader: ClassLoader) {
         if (systemUiHooksInstalled.get()) return
         HookRuntime.log("SystemUI 就绪：安装锁屏按钮层级 hook（loader=${loader.javaClass.simpleName}）")
+        // **宿主 loader 必须先记下来**（2026-11-14 真机）：`HookRuntime.appContext()` 原来用
+        // `Class.forName("android.app.ActivityThread")`，那条走的是模块自己的 classLoader，
+        // 看不见 framework 类 ⇒ SystemUI 一重启就恒返回 null ⇒ 三条链的渲染器再也起不来
+        // （真机症状：属性=1、日志 tick 里 active=true，但永远没有「启动渲染器」）。
+        HookRuntime.noteHostLoader(loader)
+        HookRuntime.log(
+            "ALIVE 宿主 loader=${loader.javaClass.name} " +
+                "能看到 Instrumentation=" +
+                runCatching {
+                    Class.forName("android.app.Instrumentation", false, loader) != null
+                }.getOrDefault(false),
+        )
+        // 一手来源：Application 建好的一刻就把它缓存下来（`currentApplication` 那时可能还是 null）。
+        runCatching {
+            hookAll(
+                "android.app.Instrumentation",
+                loader,
+                "callApplicationOnCreate",
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val r = chain.proceed()
+                        runCatching {
+                            HookRuntime.noteApplication(
+                                chain.getArg(0) as? android.app.Application,
+                            )
+                        }
+                        return r
+                    }
+                },
+            )
+        }
+        runCatching { HookRuntime.appContext() }
         // 「AOD 透出壁纸」（v1.22.80）：AOD 的 `AODView`/`DozeHost` 由 `com.miui.aod` 的
         // **插件 classloader 加载在本进程**（logcat：`27090 D AODView : ...`，27090 就是 SystemUI），
         // 所以 hook 必须装这里，且只能按类名认人。见 [AliveAodHost]。
         runCatching { AliveAodHost.install(this, loader) }
+        // **HyperMusicCover 共存**（2026-11-14，判据重做见 [Coexist]）。
+        //
+        // MC 的封面**就是锁屏壁纸纹理**（它 hook 壁纸进程的 `ImageEngineImpl` 换掉要上传的
+        // bitmap），而我们的 `he-*` 是壁纸 leash 的子层 ⇒ 必然盖住它，只能让开。
+        // 让开的判据要读 MC 的源头状态（`Main.sCoverMode` + `keepsWallpaper()`），
+        // 而它的类只能从下面这两个 hook 里拿到 —— 不猜类名，见 [Coexist.noteReceiver]。
+        runCatching {
+            // 绑定模块：`Coexist` 拿到 MC 的类之后要装 `enter/exitCoverMode` 的 hook
+            // （0 延迟信号，见 `Coexist.installModeHooks`）
+            Coexist.bindModule(this)
+            Coexist.start()
+        }
+        // ① 认 classloader：MC 的 ProbeReceiver 自己已被 R8 混淆，所以不看名字，
+        //    只拿注册时那个实例的 classLoader 去加载 `com.os4.musiccover.Main`，成功即认到人。
+        runCatching {
+            hookAll(
+                "android.app.ContextImpl",
+                loader,
+                "registerReceiver",
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val r = chain.proceed()
+                        runCatching { Coexist.noteReceiver(chain.getArg(0)) }
+                        return r
+                    }
+                },
+            )
+        }
+        // ② 兜底：MC 推 / 收封面的唯一开关是 `op=art` 的 `off` 位
+        //    （`CoverPush#pushArtToWallpaper`）。主判据读不到时才用它。
+        runCatching {
+            hookAll(
+                "android.app.ContextImpl",
+                loader,
+                "sendBroadcast",
+                object : XposedInterface.Hooker {
+                    override fun intercept(chain: XposedInterface.Chain): Any? {
+                        val intent = chain.getArg(0) as? android.content.Intent
+                        if (intent != null && intent.action == Coexist.ACTION) {
+                            runCatching {
+                                Coexist.noteBroadcast(
+                                    intent.action,
+                                    intent.getStringExtra("op"),
+                                    intent.getBooleanExtra("off", false),
+                                )
+                            }
+                        }
+                        return chain.proceed()
+                    }
+                },
+            )
+        }
         // 诊断（2026-10-22）：确认 SystemUI 进程里能否建 EGL / 跑 GL —— 空间壁纸架构的前提。
         // 只读探针，不接入任何逻辑；日志前缀 GPUPROBE。
         runCatching { GpuProbe.run("systemui") }
+        // **壁纸进程重启监视**（2026-11-15）：miwallpaper 每次进程启动都会把 pid 写进
+        // `debug.hyperextreme.wp_pid`（见 [markWallpaperProcess]）。这里比对 pid ——
+        // 变了就说明我们的层全成了孤儿（父 leash 被销毁），经 provider 通知 App 自动关闭当前链。
+        // 只在某条链生效时判断，空闲期不打扰。见 [WallpaperProcWatch]。
+        runCatching { WallpaperProcWatch.start() }
         // **临时探针**（2026-11-08）：量 AOD 时钟的实际位置（日志前缀 AODCLOCK）。
         // 挂在下面通用 `View#onAttachedToWindow` 里按类名前缀认人 ——
         // 实测 `Class.forName("com.miui.aod.AODView", 宿主loader)` 找不到
@@ -207,6 +303,8 @@ class HookEntry : XposedModule() {
         }
         // 「空间壁纸 / 光栅 / Alive」三条渲染器开关轮询（2026-11-14 合并）：
         // 原来是三个常驻线程、每秒各唤醒一次；现在一条线程轮完三条链（见 [RendererPollers]）。
+        // 上游 v1.1 在空间那条线程里接了 [Coexist] 的封面让路；本 fork 的让路信号走
+        // YieldGate（HMC Enhanced 写 `hyperextreme_yield_cover`），所以保留合并版轮询。
         RendererPollers.start()
         // 「视差效果覆盖桌面」第二步：桌面主体层（TYPE_WALLPAPER 窗口）。
         // 拿 Context 的时机不稳定（SystemUI 里 currentApplication 有时还没就绪），
@@ -371,6 +469,11 @@ class HookEntry : XposedModule() {
         // SystemUI 进程。与「锁屏按钮置顶」「景深」两条链完全无关（不改文件、不看保护期、
         // 不动判定源字段），装不上也不影响它们；实现与全部注释见 [LockScreenTone]。
         results["强制深浅"] = attempt("强制锁屏元素深浅") { LockScreenTone.install(this, loader) }
+        // 「锁屏内容闸门」（2026-11-19）：`StatusBarStateControllerImpl#setState` 的**唯一** hook 点。
+        // 三条景深主体链（空间 / 光栅 / Alive）要靠它判断"主体该不该存在" —— 解锁后下拉通知中心时，
+        // 背景走的是"包含下方"的捕获管线（不尊重可见性/alpha），主体会被连同背景一起取走。
+        // 视差链也改为订阅它（同一方法被同一模块 hook 两次会互相覆盖）。
+        results["锁屏内容闸门"] = attempt("锁屏内容闸门") { KeyguardContentGate.install(this, loader) }
         // 「视差壁纸效果」（2026-10-12，需求三）：在锁屏树最底插背景层（只盖系统壁纸）+
         // 主体/背景的相对位移。同样**自成一条链**：不改文件、不看保护期、不碰前三条链的覆盖点；
         // 开启状态与图片都从 provider 读（App 是权威）。实现与全部设计见 [ParallaxBg]。
@@ -411,17 +514,6 @@ class HookEntry : XposedModule() {
         results["Alive三态状态源"] = attempt("Alive-scrim 状态") {
             AliveScrim.install(this, loader)
         }
-        // 「打开多任务时隐藏状态栏」（2026-10-16，需求：系统桌面 → 多任务）：hook 桌面发给 SystemUI 的
-        // overview 通知（`LauncherProxyService$1#onTransact` 的 case 62/63），生效动作在 SystemUI 进程内
-        // （自家 token 设状态栏位、退出还原）。与上面几条链零耦合；实现与全部设计见 [RecentsStatusBar]。
-        results["多任务隐藏状态栏"] = attempt("多任务隐藏状态栏") { RecentsStatusBar.install(this, loader) }
-        // **WMShell 多任务状态只读探针**（v1.2.2，纯诊断）：hook WMShell 自己按 display 追踪
-        // 多任务动画的两处 `onTransitionStateChanged(int,int)` + 注册入口 `addAnimationStateListener`，
-        // 只读两个 int 打日志、**不改任何行为**。目的是查清 shade 操作会不会污染这套信号
-        // （桌面侧 T3 就是被 shade 误发的），以及两个 int 的确切取值。
-        // ⚠ 刻意**不并入 results**（不参与 [anyOk] / 幂等位）：它是可选项，
-        // 装不上也不能拖累上面几条既有链的状态判定。
-        runCatching { attempt("WMShell 状态探针") { RecentsStateProbe.install(this, loader) } }
         // **一处都没挂上就不占幂等位** —— 关键：上一版是"进函数就置位"，结果用错的 loader
         // 试一次（四处全"未找到"）之后，`onPackageReady` 带着正确 loader 再来就被挡回了。
         // 现在改成"成功才置位"，错的 loader 试过还能等对的。
@@ -527,6 +619,36 @@ class HookEntry : XposedModule() {
             block()
         } catch (error: Throwable) {
             HookRuntime.log("hook[$name] 安装失败: $error")
+        }
+    }
+
+    /**
+     * 在 **miwallpaper 进程**里写下"我是第几代进程"（2026-11-15）。
+     *
+     * `onPackageReady` 每个进程启动都会走一次，所以 pid 变化 = 进程重启。
+     * SystemUI 侧的 [WallpaperProcWatch] 读这两个值来判断要不要自动关闭当前生效的链。
+     *
+     * 用 `SystemProperties.set`（反射、共享内存、不 fork）：进程里没有 Context 也能写，
+     * 与 `SpatialWallpaperAlpha.publish()` 同一条通道。
+     *
+     * 写完**回读校验**并打日志：万一被 hidden API / SELinux 拦下，日志里一眼能看到，
+     * 不必再猜"为什么自动关闭不触发"。
+     */
+    private fun markWallpaperProcess() {
+        val pid = android.os.Process.myPid().toString()
+        val at = android.os.SystemClock.elapsedRealtime().toString()
+        val cls = Class.forName("android.os.SystemProperties")
+        val set = cls.getMethod("set", String::class.java, String::class.java)
+        set.invoke(null, WallpaperProcWatch.PROP_PID, pid)
+        set.invoke(null, WallpaperProcWatch.PROP_AT, at)
+        val back = HookRuntime.systemProperty(WallpaperProcWatch.PROP_PID).trim()
+        if (back == pid) {
+            HookRuntime.log("WALLPAPER_PROC 进程代际标记：pid=$pid at=$at")
+        } else {
+            HookRuntime.log(
+                "WALLPAPER_PROC 写 ${WallpaperProcWatch.PROP_PID} 失败：期望 $pid 实际 [$back]" +
+                    "（hidden API / SELinux 拦截？自动关闭将失效）",
+            )
         }
     }
 
@@ -1389,7 +1511,7 @@ class HookEntry : XposedModule() {
          * 起因：排查时连续几轮都只能看到旧的「已挂」日志，无法区分"没装新包"和"新逻辑没跑到"。
          * **每次改动都更新它。**
          */
-        const val BUILD_TAG = "2026-11-10.20-25 v1.22.81 / v1.0 Beta1（**壁纸重置弹窗**（用户 2026-11-10 要求；纯 UI，不动 hook）：① 现象 = Alive 的解锁动画（AOD→桌面 tr=2 球扩 / 锁屏→桌面内容交叉）在两种壁纸组合下丢失或露系统壁纸：(a) 系统锁屏壁纸走 `MiuiKeyguardPictorialWallpaper`（开景深），(b) 系统与锁屏是两张不同壁纸。② 根因（层树实证）= 动画画在**锁屏份**上，而锁屏份挂在「解锁即销毁」的锁屏壁纸窗口里：开景深时 `WallpaperWindowToken{...} flags:1`（eLayerHidden）、父层 `MiuiKeyguardPictorialWallpaper` 同为 hidden ⇒ 日志里 28~31 帧一帧不少但屏幕上看不见；两张壁纸时是两条独立 leash，换层瞬间桌面份 buffer 陈旧（实测 `swap=锁屏 2148 / 桌面 9`）⇒ 透出系统壁纸。③ 修法 = 应用 Alive 前无条件弹「壁纸重置提示」（新增 `ui/WallpaperResetDialog`，确认键 `danger` 警示色），确认后 `AliveControl.disable(静默)` → `clear(FLAG_SYSTEM or FLAG_LOCK)` 回系统默认壁纸 → 1200ms → `killall com.miui.miwallpaper` 重建壁纸层 → 1800ms → 原 apply 流程；期间 toast「正在应用请稍后」，末了仍是「Alive壁纸已生效」。失败只写 RunLog、照常继续。④ 实测结论（决定方案）：`clear(FLAG_LOCK)` 会保留系统壁纸（`mWhich` 1/2 → 3/3 共用），`clear(both)` 才回默认；检测侧 `getWallpaperInfo` 恒 null、`getWallpaperId` 在 `mWhich=3` 时仍不同（2887/2888）⇒ 公开 API 判不了「同一张」，只能无条件 clear 兜底。**APK 版本保持 code 101 / 1.0 Beta1**。上版 v1.22.80：**AOD 从桌面进入全黑修复**（用户 2026-11-10 要求；只动 aod/SystemUI，不碰 system_server）：① 反编译定位到「AOD 画面 = 一块全屏黑底 View + 上面的时钟」，黑底来自 `AODView.makeNormalPanel` / `DozeHost.disableShowWallpaper` 的 `setBackgroundColor(-16777216)`；`DozeHost.showSecurityIdentityViewAt` 里 `z = isLinkageState() && mNeedLinkageWallpaperAnim`，`z==false` 时早退并跳过收尾的 `setBackgroundColor(0)`。`z` 只在熄屏那一刻已站在锁屏时才为 true（`updateScreenOffNeedLinkageAnimStateInternal` 要求 `mKeyguardShowing && StatusBarState==KEYGUARD`，由 `MiuiDozeService#onDreamingStarted` 用 `aodView.setTag` 递给 aod 插件）⇒ 只有「锁屏进 AOD」透明，「桌面进 AOD」停在黑底。② **第一版踩坑**：hook 装到了 `com.miui.aod` 进程 —— 无效。AOD 的类其实由 `com.miui.aod` 的**插件 classloader 加载在 SystemUI 进程**（logcat `27090 D AODView : ...`，27090 = com.android.systemui；与 `AodClockProbe` 老结论一致），所以改到 SystemUI 里装、按类名认人。③ 新增 `hook/AliveAodHost`：`View#setBackgroundColor` 只认 AODView 实例且只把 `-16777216` 改判成 0、`setBackground/setBackgroundDrawable/setBackgroundResource` 跳过、AOD 宿主入窗时兜底置空并打诊断（`bg=ColorDrawable(#FF000000)`）；只在 `AliveFlag.PROP_ACTIVE=1` 时生效（1s 缓存）。**刻意不碰 `isUsingSuperWallpaperStyle`**（会把 mMode 改成 2 = 超壁纸定位，连带改时钟布局、破坏球心 0.2335 对齐）。上版 v1.22.79：AOD 总开关联动（`doze_always_on` 为唯一判据 + 应用拦截 + 自动关闭）。**版本元数据升级（2026-11-10 用户要求）：versionCode 5→101、versionName 「0.5 Beta2」→「1.0 Beta1」，无功能改动。**）"
+const val BUILD_TAG = "2026-11-27.19-00 / 1.1 Beta1 (1101034)（**修「主页背景同步应用状态」背景错位**：显示区域那组 `cx/cy/zoom`（`HomeBg.CROP_KEY`）只属于自定义背景那张图，但主页对任何图源都无条件套用 ⇒ 开着「背景同步应用状态」时，显示的是**正在应用那条链的封面**，却被按自定义背景的显示区域平移（方向/幅度与调整页完全一致）。修法：`HomeCover` 新增 `imageSource`（`SYNCED` / `CUSTOM` / `NONE`，与 `image` 同步写、`resolve()` 一并返回来源），主页只在 `Source.CUSTOM` 时读并套用 crop，同步封面走 `SpatialCrop.DEFAULT`（铺满居中）。`remember` key 加 `cropActive`，切换来源会重算。）"
         /** 第二个作用域（2026-09-28 起）：只为了锁屏那个「自定义锁屏」按钮的层级。 */
         const val SYSTEM_UI_PACKAGE = "com.android.systemui"
 

@@ -13,10 +13,16 @@
     <!-- 「视差效果覆盖桌面」第二步：把「背景 + 主体」合成图设为系统桌面壁纸（2026-10-21）。
          SET_WALLPAPER 是 normal 权限，安装即授予，不会弹授权框。 -->
     <uses-permission android:name="android.permission.SET_WALLPAPER" />
+    <!-- 检查更新（2026-11-16）：只用于 GET 一次 Gitee 的 UPDATE.json（GitHub 仅兜底）。
+         **不上传任何信息、不请求任何第三方统计**。normal 权限，安装即授予。 -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <queries>
         <package android:name="com.miui.aod" />
         <package android:name="com.android.systemui" />
+        <!-- 景深主体抠图（AicrVision）：隐式 ACTION 绑定需要目标包可见（Android 11+）。
+             2026-11-19（issue #4）：显式 ComponentName 已先试，这条是回退路径的保险。 -->
+        <package android:name="com.xiaomi.aicr" />
         <package android:name="org.lsposed.manager" />
     </queries>
 
@@ -38,11 +44,26 @@
     <application
         android:name=".App"
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:largeHeap="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.MaskSwap">
+
+        <!--
+          AICR 广播通道的文件交换站（2026-11-19，issue #4 续）。
+          广播 extras 被 framework 禁掉了 fd（`setAllowFds(false)`），只能传 content:// Uri：
+          接收方（com.xiaomi.aicr）靠广播带的 FLAG_GRANT_READ/WRITE_URI_PERMISSION 临时拿到
+          单个文件的读写权，自己 openFileDescriptor / openOutputStream。
+          `exported=false` + `grantUriPermissions=true` 是这套用法的标准配置：
+          不对外暴露，但可以按 Uri 单次授权。范围仅 cacheDir/aicr/ 一层。
+        -->
+        <provider
+            android:name=".aicr.AicrFileProvider"
+            android:authorities="com.frederic22.hyperextreme.aicr"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!--
           启动遮罩（2026-10-29）：**没有 setContentView** 的空 Activity，窗口内容就是
@@ -93,6 +114,16 @@
         -->
         <activity
             android:name=".ui.SpatialCropActivity"
+            android:exported="false"
+            android:theme="@style/Theme.MaskSwap" />
+
+        <!--
+          「自定义背景 · 显示区域调整」（2026-11-27）：同一套骨架、平面预览口径。
+          - exported=false：只由设置页内部拉起；
+          - theme 与显示区域页一致（深色下系统栏图标才看得见）。
+        -->
+        <activity
+            android:name=".ui.HomeBgCropActivity"
             android:exported="false"
             android:theme="@style/Theme.MaskSwap" />
 

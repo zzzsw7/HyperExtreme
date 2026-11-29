@@ -38,8 +38,9 @@ import kotlin.math.roundToInt
  *
  * ## 它画什么
  *
- * 组里第 0 张是**基点图**；用户左右转手机时，按角度在两两之间做**擦除**过渡
- * （公式见 [RasterGlCore]）。没有景深、没有位移场，只有两张贴图 + 一条带。
+ * **归位点**那张是起点：默认（左右镜像展示 = 开）是第 0 张；关掉时是中点（`n / 2`）。
+ * 用户左右转手机时，按角度在两两之间做**擦除**过渡（公式见 [RasterGlCore]）。
+ * 没有景深、没有位移场，只有两张贴图 + 一条带。
  *
  * ## 与空间壁纸的关系
  *
@@ -104,8 +105,27 @@ internal object RasterRenderer {
     private var settleOnIdle = true
 
     /**
+     * 本次运行的「左右镜像展示」（`RasterFlag.PROP_MIRROR`，2026-11-13）。
+     *
+     * 开（默认）= 归位点第 1 张，左右两侧沿同一序列（= 加这个选项之前的行为）；
+     * 关 = 归位点取中点（`n / 2`），两侧各走半边。
+     *
+     * **只读一次**：组级属性，而「正在应用的组合无法编辑」⇒ 运行期不可能变，
+     * 不需要实时通道；下一次「应用」重启渲染器时自然读到新值。
+     */
+    private var mirror = true
+
+    /**
+     * 本次运行的归位点下标（0 基）—— 由 [mirror] 与张数算出（`RasterGlCore.baseOf`）。
+     *
+     * 开镜像 / 不足 3 张 ⇒ 0；关且 ≥3 张 ⇒ `n / 2`。`pan = 0` 就落在它上面
+     * （`posOf(0…) = base`），所以所有「归零」的地方都不用改。
+     */
+    private var baseIndex = 0
+
+    /**
      * 本次运行的「过渡效果」（`RasterFlag.PROP_TRANSITION`）：0 默认 / 1 条纹 / 2 磨砂 / 3 扭曲 ——
-     * 2026-11-06 按 vivo 的 `styleId` 扩到四档。
+     * 2026-11-06 按 vivo 的 `styleId` 扩到四档；2026-11-26 加第 5 档「细线玻璃」。
      *
      * 2026-11-07 起运行中可由 [applyRealtime] 热更新（启动时仍读一次做基线）。
      */
@@ -117,11 +137,12 @@ internal object RasterRenderer {
     /** 磨砂颗粒（屏幕像素）= `screenW × 2/1200`。 */
     private var frostCellPx = 0f
 
-    /** 四档的中文名（日志用）。 */
+    /** 五档的中文名（日志用）。 */
     private fun styleLabel(): String = when (style) {
         RasterGlCore.STYLE_STRIPE -> "条纹玻璃"
         RasterGlCore.STYLE_FROST -> "磨砂玻璃"
         RasterGlCore.STYLE_TWIST -> "条纹玻璃（扭曲变形）"
+        RasterGlCore.STYLE_FINE -> "细线玻璃"
         else -> "默认"
     }
 
@@ -214,7 +235,8 @@ internal object RasterRenderer {
      *
      * 实测（2026-11-04）一张 2000×3555 现解现裁要 **528ms**，而纹理是按需加载的 ——
      * 转到第二张时会卡半秒。这里在 GL 线程之外把它们先备好，`textureFor` 只做 upload。
-     * 最多留 2 张（各 12.8MB），避免 SystemUI 堆内存被撑爆。
+     * 2026-11-13 起预取 ±2、最多留 [PRELOAD_KEEP] 张（各 12.8MB）—— 单组上限 16 张，
+     * 只备 ±1 的时候甩快一点仍会现解。
      */
     private val preloaded = java.util.concurrent.ConcurrentHashMap<Int, Bitmap>()
     private val preloading = java.util.Collections.synchronizedSet(HashSet<Int>())
@@ -255,7 +277,7 @@ internal object RasterRenderer {
     private var snapStartAt = 0L
     private var snapRun: Runnable? = null
 
-    // AOD / 解锁后「擦回第一张」
+    // AOD / 解锁后「擦回归位点」
     private var homeArmed = false
     private var homeRunning = false
     private var homeProg = 0f
@@ -315,6 +337,22 @@ internal object RasterRenderer {
 
     private const val FADE_MS = 380f
 
+    /** **仅锁屏档**解锁时的淡出时长（2026-11-26）：260ms，落在「MC 让路 150ms」与「[FADE_MS] 380ms」之间。 */
+    private const val UNLOCK_FADE_MS = 260f
+
+    /**
+     * **探测窗口**（2026-11-15）：解锁后这段时间先只看「系统壁纸真值」有没有下降，不动 alpha。
+     *
+     * 这套 ROM 的 `UniversalEngine#h()` 在解锁路径上**不被调用**（`spatial_wp_alpha` 整段恒 1），
+     * 于是「跟随真值」退化成「自己按 380ms 时间驱动」，而我们淡到 0 的过程就是把
+     * alpha=1 的系统锁屏壁纸**露出来**（用户报「解锁时闪一下锁屏壁纸」）。
+     * 真值不动 ⇒ 系统不淡 ⇒ 我们也不淡（保持 1，等系统切 leash，桌面份已是同一张图）。
+     */
+    private const val PROBE_MS = 120L
+
+    /** 预取缓存最多留几张（2026-11-13：与 ±2 的预取半径配套，4 张 ≈ 51MB）。 */
+    private const val PRELOAD_KEEP = 4
+
     /** 正在跑的淡出（null = 未在淡出）。只在 GL 线程读写。 */
     private var fadeTick: Runnable? = null
 
@@ -373,6 +411,32 @@ internal object RasterRenderer {
      * 只由三个真实事件翻转：启动时读系统锁屏态 / 解锁淡出落地 / 回锁屏复位放行。
      */
     @Volatile private var showingDesktop = false
+
+    /**
+     * **解锁镜像：每帧两份都画**（2026-11-15，照 Alive 的 `mirrorToDesk` 抄）。
+     *
+     * 置 true 期间 [drawAllFrames] 走 [drawEveryMount]（所有挂载目标各画一帧，同一套参数
+     * ⇒ 内容逐像素一致），**alpha 一格不动** —— 系统壁纸（buffer 层 alpha 恒 1）没有一帧
+     * 能透出来，而系统切 leash 那一帧桌面份就是最新内容。
+     */
+    @Volatile private var mirrorToDesk = false
+
+    /**
+     * 仅锁屏档解锁时的淡出 tick（2026-11-26）。
+     *
+     * 独立槽位，**不共用** `musicFadeTick`（MC 让路）—— 两边会互相 `removeCallbacks`。
+     * 回锁屏 / AOD 抬 alpha 前必须由 [cancelUnlockFade] 掐掉。
+     */
+    private var unlockFadeTick: Runnable? = null
+
+    /**
+     * **应用时因为「当前在桌面」而把锁屏份隐掉了**（2026-11-26）。
+     *
+     * 只有「仅锁屏档 + 当前桌面」会在挂载后 `applyAlphaTo(lockScs, 0f)`；那一下不是淡出、
+     * 不设 `fadeDoneAt`，所以第一次进锁屏时可能被复位闸挡住 ⇒ 背景停在 0、只剩前景主体。
+     * 这个标记让那次复位可以绕过闸门。
+     */
+    @Volatile private var lockHiddenForDesktop = false
 
     /**
      * **过渡期冻结**（与 `SpatialRenderer.transitionFrozen` 同义）。
@@ -523,6 +587,8 @@ internal object RasterRenderer {
         showingDesktop = readShowingDesktop(ctx)
         sharedLeash = false
         desktopOnlyShared = false
+        // 每次重建都从「没隐过」开始（2026-11-26），避免上次应用时的标记残留。
+        lockHiddenForDesktop = false
         deskOnlyAlpha = -1f
         unfreezeTransition()
         fadeDoneAt = 0L
@@ -543,9 +609,24 @@ internal object RasterRenderer {
         // 「最大幅度角度」：同样**只读一次**（生效中改只写 prefs，下一次「应用」才下发）。
         val panDeg = HookRuntime.systemProperty(
             com.frederic22.hyperextreme.data.RasterFlag.PROP_PAN_DEG,
-        ).trim().toIntOrNull()?.coerceIn(15, 45) ?: 25
+        ).trim().toIntOrNull()?.coerceIn(
+            MaskPrefs.RASTER_ANGLE_MIN,
+            MaskPrefs.RASTER_ANGLE_MAX,
+        ) ?: MaskPrefs.RASTER_ANGLE_DEFAULT
         panMaxRad = RasterGlCore.radOf(panDeg)
         HookRuntime.log("RASTER 最大幅度角度=${panDeg}°（满量程 ${"%.4f".format(panMaxRad)} rad）")
+
+        // 「左右镜像展示」（2026-11-13）：属性没写按**开**（= 加这个选项之前的行为）。
+        // 不足 3 张时 baseOf 自己会回落成 0（中点没有意义）。
+        mirror = HookRuntime.systemProperty(
+            com.frederic22.hyperextreme.data.RasterFlag.PROP_MIRROR,
+        ).trim() != "0"
+        baseIndex = RasterGlCore.baseOf(images.size, mirror)
+        HookRuntime.log(
+            "RASTER 左右镜像展示=${if (mirror) 1 else 0}" +
+                "（归位点 #$baseIndex / 共 ${images.size} 张，" +
+                "每张 ${"%.2f".format(Math.toDegrees(RasterGlCore.stepOf(panMaxRad, images.size).toDouble()))}°）",
+        )
 
         // 「停顿时就近归位」：属性没写也按**开**（= 加这个选项之前的行为）。
         settleOnIdle = HookRuntime.systemProperty(
@@ -556,9 +637,9 @@ internal object RasterRenderer {
         // 「过渡效果」：同样只读一次；属性没写 / 非法按 0（= 加这个选项之前的行为）。
         style = HookRuntime.systemProperty(
             com.frederic22.hyperextreme.data.RasterFlag.PROP_TRANSITION,
-        ).trim().toIntOrNull()?.coerceIn(0, 3) ?: 0
-        // 周期 / 颗粒都按**屏宽等比**（19px、2px @1200）。像素口径 ⇒ AOD 的 5% 缩放不会变形。
-        stripePeriodPx = screenW * (RasterGlCore.STRIPE_PERIOD_PX_1200 / RasterGlCore.STRIPE_BASE_W)
+        ).trim().toIntOrNull()?.coerceIn(0, RasterGlCore.STYLE_FINE) ?: 0
+        // 周期 / 颗粒都按**屏宽等比**（19px、2px @1200；细线玻璃 136.8px）。像素口径 ⇒ AOD 的 5% 缩放不会变形。
+        stripePeriodPx = RasterGlCore.periodPxOf(style, screenW.toFloat())
         frostCellPx = screenW * (RasterGlCore.FROST_CELL_PX_1200 / RasterGlCore.STRIPE_BASE_W)
         HookRuntime.log(
             "RASTER 过渡效果=${styleLabel()}" +
@@ -577,7 +658,7 @@ internal object RasterRenderer {
         )
 
         // 五、挂到壁纸 leash
-        attachToLeash(scope)
+        attachToLeashWithRetry(scope)
 
         startSensor(ctx)
         watchScreen(ctx)
@@ -586,6 +667,23 @@ internal object RasterRenderer {
             "RASTER 渲染器已启动：key=$key scope=$scope 图 ${images.size} 张，" +
                 "屏幕 ${screenW}×$screenH",
         )
+        // **不再从 0 淡入**（v1.22.100）：挂载时 alpha 就是 1，桌面份与锁屏份都在。
+        // MC 让路恢复的过渡由 `fadeAlphaTo(1f)` 在重新挂载后显式调用（见 HookEntry）。
+        musicFadeTick?.let { handler?.removeCallbacks(it) }
+        musicFadeTick = null
+        currentAlpha = 1f
+        pendingRaise = false
+        // 启动时 MC 已在全屏封面 ⇒ 直接以让路态上屏（v1.22.105）：锁屏份 0，桌面份不动。
+        if (Coexist.musicCoverOn) {
+            musicYielded = true
+            applyAlphaTo(lockScs, 0f)
+            HookRuntime.log("RASTER 启动时 MC 封面已在锁屏上 ⇒ 以让路态启动（锁屏份 0）")
+        }
+        // **景深主体必须在启动后主动重算**（v1.22.101）：MC 让路那一下
+        // `Coexist.musicCoverOn` 先翻 false、渲染器还没起来 ⇒ `SpatialForegroundHider.handle()`
+        // 走「旧链」把 `keyguard_foreground_layer` 压成 INVISIBLE / 摘掉系统主体；
+        // 这里不补一刀，景深就一直不回来（用户：「三者恢复时我们的景深都没恢复」）。
+        runCatching { SpatialForegroundHider.refresh() }
     }
 
     /** 把每个挂载目标 reparent 到系统的壁纸 leash（逐条容错，挂不上的丢弃）。 */
@@ -605,6 +703,9 @@ internal object RasterRenderer {
             "reparent", android.view.SurfaceControl::class.java, android.view.SurfaceControl::class.java,
         )
         val show = txClass.getMethod("show", android.view.SurfaceControl::class.java)
+        // ⚠️ **挂载时不设 alpha**（v1.22.100 回退 v1.22.97 的「先全透再淡入」）：
+        // 那套淡入只对 `lockScs` 生效，桌面份（`locked=false`）设成 0 之后再没人抬
+        // ⇒ 全局 / 桌面档在桌面上永远是空的。新建 SC 默认 alpha=1，正是 v1.22.95 的行为。
 
         fun leashOf(locked: Boolean): Any? {
             val token = runCatching { gw.invoke(inst, 0, locked) }.getOrNull() ?: return null
@@ -656,7 +757,18 @@ internal object RasterRenderer {
             )
             setDeskOnlyAlpha(if (showingDesktop) 1f else 0f, force = true)
         }
-        if (kept.size != mounts.size) {
+        // **仅锁屏档 + 当前在桌面**（2026-11-26 用户报）：壁纸相同 + 未开景深时系统只有一条 leash，
+        // 桌面复用的是锁屏那条 ⇒ 刚「立即替换」回到桌面就直接看到我们的图。这里按挂载时的显示态先隐掉。
+        // ⚠️ 判据用 **scope**（不能用 `mounts` 形态：全局档共用 leash 时会退化）。
+        // ⚠️ 背景 SC 与前景主体是两套通道：`RasterOverlay` 是系统前景层的 View，`applyAlphaTo` 管不到
+        // ⇒ 必须单独 `fadeOutOnUnlock()`，否则第一次进锁屏只剩主体。
+        if (scope == MaskPrefs.SPATIAL_SCOPE_LOCK && showingDesktop) {
+            HookRuntime.log("RASTER 仅锁屏档：当前在桌面 → 锁屏份 + 前景主体一起隐（回锁屏再抬）")
+            forceSetAlpha(lockScs, 0f)
+            RasterOverlay.fadeOutOnUnlock()
+            lockHiddenForDesktop = true
+        }
+        if (kept.size != mounts.size && kept.isNotEmpty()) {
             val drop = mounts.filter { it !in kept }
             runCatching {
                 val tx2 = txClass.getConstructor().newInstance()
@@ -674,7 +786,41 @@ internal object RasterRenderer {
             mounts.clear()
             mounts.addAll(kept)
         }
-        check(mounts.isNotEmpty()) { "全部目标挂载失败（scope=$scope）" }
+        check(kept.isNotEmpty()) { "全部目标挂载失败（scope=$scope）" }
+    }
+
+    /**
+     * **挂载重试**（2026-11-14）。
+     *
+     * 壁纸层重建期间（`killall miwallpaper` 之后最长约 5s）`getWallpaperByShowWhenLocked`
+     * 拿不到 token，一次性挂载会直接判失败、渲染器停掉 ⇒ 用户看到的就是「点应用没反应，得再点一次」。
+     * 这里每 250ms 重试，最多 8 次；失败期间 `mounts` 保留（见上面的 `kept.isNotEmpty()`），
+     * 否则下一次从空列表起手永远挂不上。
+     */
+    private fun attachToLeashWithRetry(scope: Int) {
+        var attempt = 0
+        while (true) {
+            try {
+                attachToLeash(scope)
+                if (attempt > 0) HookRuntime.log("RASTER 挂载重试成功（第 ${attempt + 1} 次）")
+                return
+            } catch (e: IllegalStateException) {
+                attempt++
+                if (attempt >= 8) {
+                    HookRuntime.log("RASTER 挂载重试耗尽（8 次），判启动失败：${e.message}")
+                    throw e
+                }
+                if (attempt == 1 || attempt % 2 == 0) {
+                    HookRuntime.log("RASTER 壁纸层未就绪（$attempt/8），250ms 后重试：${e.message}")
+                }
+                try {
+                    Thread.sleep(250L)
+                } catch (ie: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw e
+                }
+            }
+        }
     }
 
     // ───────────────────────────── 停止 ─────────────────────────────
@@ -694,6 +840,8 @@ internal object RasterRenderer {
         cancelHome()
         resetRun?.let { handler?.removeCallbacks(it) }
         resetRun = null
+        musicFadeTick?.let { handler?.removeCallbacks(it) }
+        musicFadeTick = null
 
         runCatching {
             if (mounts.isNotEmpty()) {
@@ -747,9 +895,12 @@ internal object RasterRenderer {
         dim = 1f
         currentAlpha = 1f
         cancelFade()
+        // 解锁镜像必须一起收（否则下一次启动还在"两份都画"）
+        mirrorToDesk = false
         fadeDoneAt = 0L
         pendingRaise = false
         raiseScheduled = false
+        musicYielded = false
         sharedLeash = false
         desktopOnlyShared = false
         deskOnlyAlpha = -1f
@@ -863,7 +1014,7 @@ internal object RasterRenderer {
         // 静止门限：低于它不积分 ⇒ 噪声不会累积成漂移。
         if (abs(gyroRate) < RasterGlCore.GYRO_GATE) return
 
-        // 等"恢复后第一个运动方向"：等到了就直接开始擦回第一张。
+        // 等"恢复后第一个运动方向"：等到了就直接开始擦回归位点。
         if (homeArmed && !homeRunning) {
             startHomeWipe(if (gyroRate > 0f) 1f else -1f)
             return
@@ -871,7 +1022,8 @@ internal object RasterRenderer {
         if (homeRunning) return
 
         val before = pan
-        pan = (pan + gyroRate * dt).coerceIn(-panMaxRad, panMaxRad)
+        val range = RasterGlCore.panRangeOf(images.size, baseIndex, panMaxRad)
+        pan = (pan + gyroRate * dt).coerceIn(range.start, range.endInclusive)
         val delta = pan - before
         if (abs(delta) < 1e-9f) return
 
@@ -894,13 +1046,13 @@ internal object RasterRenderer {
         }
     }
 
-    /** 当前连续图号（0 .. N−1）。 */
-    private fun fValue(): Float {
-        val n = images.size
-        if (n < 2) return 0f
-        val step = panMaxRad / (n - 1)
-        return (abs(pan) / step).coerceIn(0f, (n - 1).toFloat())
-    }
+    /**
+     * 当前连续图号（0 .. N−1）。
+     *
+     * 开镜像 = `|pan| / step`；关镜像 = `base + pan / step` —— 统一走
+     * `RasterGlCore.posOf`，**不要在这里自己算**（两条链口径一漂，两种挂载模式看到的图就不同）。
+     */
+    private fun fValue(): Float = RasterGlCore.posOf(pan, images.size, baseIndex, panMaxRad)
 
     // ───────────────────────────── 收尾（补完这一擦） ─────────────────────────────
 
@@ -925,8 +1077,13 @@ internal object RasterRenderer {
         } else {
             idx.toFloat()
         }
-        val step = panMaxRad / (images.size - 1)
-        startSnap(target * step * (if (pan >= 0f) 1f else -1f))
+        // 图号 → 累计角：开镜像要带符号（两侧共用同一序列），关镜像由 pos−base 决定方向。
+        startSnap(
+            RasterGlCore.panOf(
+                target, images.size, baseIndex, panMaxRad,
+                if (pan >= 0f) 1f else -1f,
+            ),
+        )
     }
 
     private fun startSnap(targetPan: Float) {
@@ -969,10 +1126,12 @@ internal object RasterRenderer {
     // ───────────────────────────── 基点重置 ─────────────────────────────
 
     /**
-     * 「擦回第一张」：AOD 与锁屏一致 / 解锁回锁屏时用（用户 2026-11-04）。
+     * 「擦回归位点」：AOD 与锁屏一致 / 解锁回锁屏时用（用户 2026-11-04）。
      *
      * 方向取**恢复后第一个运动方向**（`onYaw` 里等），超时用上一次的方向；
-     * 跨多张也只擦**一次**（把当前这张整体擦到图 0），否则从第 4 张回第 1 张要擦三遍。
+     * 跨多张也只擦**一次**（把当前这张整体擦到归位点），否则从第 16 张回第 8 张要擦八遍。
+     *
+     * 2026-11-13：目标从固定的第 0 张改成 [baseIndex]（开镜像时仍是第 0 张）。
      */
     private fun armHomeWipe() {
         if (images.size < 2) {
@@ -988,7 +1147,7 @@ internal object RasterRenderer {
         }
         homeArmRun = r
         handler?.postDelayed(r, RasterGlCore.HOME_WAIT_MS)
-        HookRuntime.log("RASTER 已待命：等恢复后的第一个运动方向再擦回第一张")
+        HookRuntime.log("RASTER 已待命：等恢复后的第一个运动方向再擦回归位点")
     }
 
     private fun startHomeWipe(dir: Float) {
@@ -997,7 +1156,8 @@ internal object RasterRenderer {
         homeArmRun = null
         val f = fValue()
         homeFrom = f.roundToInt().coerceIn(0, images.size - 1)
-        if (homeFrom == 0 && f < 0.5f) {
+        // 已经在归位点上（关镜像时是中点，不是第 0 张）⇒ 不用擦。
+        if (homeFrom == baseIndex && abs(f - baseIndex) < 0.5f) {
             pan = 0f
             dirty = true
             renderIfNeeded(force = true)
@@ -1007,7 +1167,10 @@ internal object RasterRenderer {
         homeRunning = true
         homeProg = 0f
         homeStartAt = SystemClock.elapsedRealtime()
-        HookRuntime.log("RASTER 擦回第一张：从 #$homeFrom，方向=${if (dir > 0) "右→左" else "左→右"}")
+        HookRuntime.log(
+            "RASTER 擦回归位点：从 #$homeFrom 到 #$baseIndex，" +
+                "方向=${if (dir > 0) "右→左" else "左→右"}",
+        )
         handler?.post(homeTick)
     }
 
@@ -1029,7 +1192,7 @@ internal object RasterRenderer {
                 gyroRate = 0f
                 dirty = true
                 renderIfNeeded(force = true)
-                HookRuntime.log("RASTER 已回到基点（第 1 张）")
+                HookRuntime.log("RASTER 已回到归位点（第 ${baseIndex + 1} 张）")
             } else {
                 handler?.postDelayed(this, 16)
             }
@@ -1074,7 +1237,7 @@ internal object RasterRenderer {
         handler?.post {
             if (runningKey == null) return@post
             if (newStyle == style && newSettle == settleOnIdle) return@post
-            style = newStyle.coerceIn(0, 3)
+            style = newStyle.coerceIn(0, RasterGlCore.STYLE_FINE)
             settleOnIdle = newSettle
             HookRuntime.log(
                 "RASTER 参数热更新：过渡效果=${styleLabel()}" +
@@ -1166,12 +1329,15 @@ internal object RasterRenderer {
      * * **0.5** = 与锁屏一致的全屏 AOD ⇒ **先归位（750ms）再冻结**（2026-11-06 用户要求）。
      *
      * 全屏 AOD 的归位**不受「停顿时就近归位」开关影响**：那个开关管的是"停在两张之间"，
-     * 这里必须回到第 1 张 —— 与退出 AOD 后的基准一致，否则 AOD 里就停在半擦状态。
+     * 这里必须回到**归位点**（开镜像 = 第 1 张，关镜像 = 中点）—— 与退出 AOD 后的基准一致，
+     * 否则 AOD 里就停在半擦状态。
      */
     fun onEnterAod(black: Float) {
         handler?.post {
             if (runningKey == null) return@post
             aodActive = true
+            // 进 AOD 只画锁屏份（桌面 leash 不可见），把解锁镜像关掉
+            mirrorToDesk = false
             dim = (1f - black.coerceIn(0f, 1f))
             // 诊断（2026-11-07）：自定义 AOD 下 black=1.0 ⇒ dim=0（全黑），最容易暴露「不恢复」。
             HookRuntime.log(
@@ -1205,7 +1371,7 @@ internal object RasterRenderer {
     }
 
     /**
-     * AOD 归位：用 handler 节拍把 `pan` 抹回 0（第 1 张），**不依赖陀螺仪**
+     * AOD 归位：用 handler 节拍把 `pan` 抹回 0（= 归位点那张），**不依赖陀螺仪**
      * （灭屏时系统会停掉这个非 wake-up 传感器 —— 空间壁纸 2026-10-29 实证）。
      *
      * 曲线与 `SpatialRenderer.startAodHomingLocked` 逐字一致：ease-out quartic / 750ms。
@@ -1215,14 +1381,14 @@ internal object RasterRenderer {
         // **幂等早退**：AOD 期间系统会反复调 `doWallpaperBlackAnim`（真机日志：0.1~1.8s 一次），
         // 每次重开 750ms 动画会让归位永远走不到终点。已经在跑就不再重启。
         if (aodHomeTick != null) return
-        // 已经在第 1 张：不用动画，直接冻结。
+        // 已经在归位点：不用动画，直接冻结。
         if (abs(pan) < 1e-4f) {
             pan = 0f
             aodFrozen = true
-            HookRuntime.log("RASTER AOD 归位：本来就在第 1 张 ⇒ 直接冻结")
+            HookRuntime.log("RASTER AOD 归位：本来就在归位点 ⇒ 直接冻结")
             return
         }
-        // 归位的目标就是第 1 张 ⇒ 正在跑的收尾 / 擦回都作废，否则会和归位抢 pan。
+        // 归位的目标就是归位点 ⇒ 正在跑的收尾 / 擦回都作废，否则会和归位抢 pan。
         cancelSnap()
         cancelHome()
         val from = pan
@@ -1270,7 +1436,7 @@ internal object RasterRenderer {
     /**
      * 退出 AOD（回锁屏）：解冻 + 压暗复位 + **重注册传感器** + 补一帧。
      *
-     * **不再「带过渡擦回第一张」**（2026-11-06）：进入 AOD 时已经归位到第 1 张，
+     * **不再「带过渡擦回归位点」**（2026-11-06）：进入 AOD 时已经归位到归位点，
      * 这里再 `armHomeWipe()` 会挂一个"等第一个运动方向"的待命，把退出后的**第一次转头吞掉**。
      */
     fun onExitAod() {
@@ -1317,6 +1483,18 @@ internal object RasterRenderer {
      * 经 `debug.hyperextreme.spatial_wp_alpha`（×1000）桥过来，读得到就跟随；
      * 读不到退回 380ms 线性。结束真值 = `SpatialUnlockFade.isFadingAway()` 落回 false。
      */
+    /**
+     * **解锁：两份都画、alpha 全程 1**（2026-11-15，照 Alive 的 `mirrorToDesk` 抄，与空间同一套）。
+     *
+     * 真机硬数据：系统壁纸 buffer 层 alpha 恒为 1，而 `UniversalEngine#h()` 只是**间歇性**
+     * 被调用 ⇒ 任何 alpha 淡出都会把系统锁屏壁纸露出来。Alive 的解锁路径 alpha 全程 1、
+     * 桌面份每帧都更新，**实证不闪**；这里照抄同样的两条：
+     *
+     * 1. **alpha 一格不动**；
+     * 2. **每帧两份都画**（[mirrorToDesk]）—— 系统切 leash 那一帧桌面份就是最新内容。
+     *
+     * 收尾只剩「翻显示态 + 停镜像」，判据三选一（`isFadingAway()` 可能恒 null，见 v1.22.112）。
+     */
     fun fadeOutOnUnlock() {
         val h = handler ?: return
         h.post {
@@ -1325,7 +1503,7 @@ internal object RasterRenderer {
             // `startKeyguardExitAnimationByInteractiveOrFullAODUnlockAnimation`，
             // **不会**调 `doWallpaperBlackAnim(show=true)` ⇒ `onExitAod()` 不执行 ⇒
             // `dim` 停在 AOD 的 0.5。必须在这里无条件复位（2026-11-05 真机问题二）。
-            // 放在所有分支之前：仅桌面档、共用 leash、正常淡出都要复位。
+            // 放在所有分支之前：仅桌面档、共用 leash、镜像都要复位。
             val hadDim = dim < 0.999f
             if (hadDim) {
                 dim = 1f
@@ -1334,8 +1512,7 @@ internal object RasterRenderer {
             }
             // 冻结同样要解：AOD 里 aodFrozen=true，这条路径上没有 onExitAod 帮它解。
             // 两个标志都要清：aodFrozen 拦的是绘制，transitionFrozen 拦的是采样/重绘。
-            // AOD 归位 tick 也必须作废 —— 否则它落地后会把 aodFrozen 又写成 true
-            // （空间壁纸 v1.17.6 真机日志实证的顺序）。
+            // AOD 归位 tick 也必须作废 —— 否则它落地后会把 aodFrozen 又写成 true。
             cancelAodHoming()
             // **AOD 直接解锁不经过 `onExitAod()`** ⇒ 标志必须在这里清（v1.20.5），
             // 否则残留 true 会让下一次回锁屏的复位只抬 GL 份、主体永远不显。
@@ -1343,98 +1520,82 @@ internal object RasterRenderer {
             aodFrozen = false
             unfreezeTransition()
             if (lockScs.isEmpty()) {
-                // 仅桌面档（没有锁屏份）：不需要淡出。解锁后这份该显示 ⇒ alpha 1.0。
+                // 仅桌面档（没有锁屏份）：不需要镜像。解锁后这份该显示 ⇒ alpha 1.0。
                 setDeskOnlyAlpha(1f)
-                // 补一帧让复位后的亮度落到桌面。
                 if (hadDim && screenOn()) forceDraw()
                 return@post
             }
             // 幂等：三个触发点（退场动画起点 / 锁屏状态跳变 / dismiss 动画）都会到，先到者生效。
-            // 少了这句，第二次触发会把已淡到一半的 alpha 重置回 1（看得见的回弹）。
             if (fadeTick != null) return@post
             cancelFade()
             // 灭屏触发的 showing→false 不是解锁：那时 swap 必阻塞，会把 GL 线程卡死。
             if (!screenOn()) {
-                HookRuntime.log("RASTER 解锁淡出 跳过（灭屏触发，非解锁）")
+                HookRuntime.log("RASTER 解锁 跳过（灭屏触发，非解锁）")
                 return@post
             }
             // **景深主体同步退场**（2026-11-04）：它是窗口内的 View，系统那 200ms 的
-            // self-blur ramp 照样糊到它 ⇒ 任何时候都要退。必须在 sharedLeash 分支**之前**：
-            // 共用 leash 只是省掉 GL 那份的 alpha 淡出，前景主体照样要退。
+            // self-blur ramp 照样糊到它 ⇒ 任何时候都要退（必须在 sharedLeash 之前）。
             runCatching { RasterOverlay.fadeOutOnUnlock() }
-            // **共用一条 leash ⇒ 不淡出**：它解锁后还要当桌面壁纸用，淡到 0 桌面就空了。
-            // 系统自己会让这条 leash 连续过渡 ⇒ 本来就不需要切换，天然无缝。
+            // **仅锁屏档**（没有任何桌面份）：镜像没有意义 —— 没有第二份可画。
+            // 系统那套淡出只作用于 miwallpaper 自己的 Surface，我们是 leash 的兄弟 ⇒
+            // 会一直不透明到 leash 消失 = 硬切（用户 2026-11-26 报「进桌面没有过渡、
+            // 半秒内硬切」；壁纸相同时那条 leash 就是桌面层，桌面一直显示）。
+            // 判据用 **scope**，不是 `mounts` 的形态（2026-11-26 修）：全局档在「壁纸相同 + 未开景深」
+            // 时会被共用 leash 降级成只剩锁屏份，用形态判断会误伤它的桌面份。
+            if (runningScope == MaskPrefs.SPATIAL_SCOPE_LOCK) {
+                showingDesktop = true
+                mirrorToDesk = false
+                // 解锁后不需要「应用时隐过」这条复位了（2026-11-26），避免标记残留。
+                lockHiddenForDesktop = false
+                HookRuntime.log(
+                    "RASTER 解锁：仅锁屏档 → " + UNLOCK_FADE_MS +
+                        "ms 淡出锁屏份（无桌面份可镜像）",
+                )
+                fadeOutLockedForUnlock()
+                return@post
+            }
+            // **共用一条 leash ⇒ 不动任何东西**：它解锁后还要当桌面壁纸用。
             if (sharedLeash) {
-                HookRuntime.log("RASTER 解锁淡出 跳过（共用一条 leash，交给系统连续过渡）")
-                // 共用 leash 没有「桌面份接手」这一步，压暗复位后必须自己补一帧。
+                HookRuntime.log("RASTER 解锁 跳过（共用一条 leash，交给系统连续过渡）")
                 if (hadDim && screenOn()) forceDraw()
                 return@post
             }
-            // 冻结整个过渡期（见 transitionFrozen）：不采样、不重绘。
-            freezeTransition()
-            // **把「冻结的这一帧」同时写进两份**：桌面那份的 buffer 队列里躺的是旧内容，
-            // 而 SF 是 FIFO 从队头取 ⇒ 切换后先吐旧帧 = 用户看到的「景物换了位置」。
-            val deskBefore = swapDeskFrames
-            freezeFrameForBoth()
-            val deskReady = swapDeskFrames > deskBefore
+            // ── 镜像：两份都画、alpha 一格不动 ────────────────────────────────
+            mirrorToDesk = true
+            forceDraw()
             val started = SystemClock.elapsedRealtime()
-            // 见过 `mMiKeyguardFadingAway == true` 才认后面的 false 是"动画结束"，
-            // 否则启动瞬间它可能还是初始的 false，会被误判成"立刻结束"。
+            // 见过 `mMiKeyguardFadingAway == true` 才认后面的 false 是"动画结束"
+            // （启动瞬间它可能还是初始的 false，会被误判成"立刻结束"）
             var sawFading = false
-            var usedExternal = false
-            var minExt = 1f
-            // 从**当前值**起，不是从 1：淡出若被重复触发（两个入口 / 状态抖动），
-            // 从 1 重开会让 alpha 跳回去 = 又一次闪回。
-            var lastA = currentAlpha
             val r = object : Runnable {
                 override fun run() {
-                    val scs = lockScs
-                    if (scs.isEmpty() || runningKey == null) {
+                    if (runningKey == null) {
                         fadeTick = null
+                        mirrorToDesk = false
                         return
                     }
-                    val now = SystemClock.elapsedRealtime()
-                    val elapsed = now - started
-                    val timeBased = (1f - elapsed.toFloat() / FADE_MS).coerceIn(0f, 1f)
-                    // 只跟「系统真的在降」的区间（0.02..0.999）：稳定 1 = 还没开始，
-                    // 稳定 0 = 壁纸未呈现，都不跟 —— 否则会被"恒 0"瞬间拉黑。
-                    val extV = readSystemWallpaperAlpha()?.takeIf { it > 0.02f && it < 0.999f }
-                    // ⚠️ 与**自己的历史值**取 min，不能和时间驱动比：后者会让我们恒 ≤ 系统，
-                    // 于是总是先消失、露出系统壁纸（空间壁纸 2026-10-28 真机现象）。
-                    var a = if (extV != null) minOf(lastA, extV) else minOf(lastA, timeBased)
-                    if (extV != null) {
-                        usedExternal = true
-                        if (extV < minExt) minExt = extV
-                    }
-                    // **结束真值**：系统退场标志一落，立刻归 0 —— 不管 FADE_MS 估得准不准。
+                    val elapsed = SystemClock.elapsedRealtime() - started
                     val fading = SpatialUnlockFade.isFadingAway()
                     if (fading == true) sawFading = true
-                    val done = sawFading && fading == false
-                    if (done) {
-                        a = 0f
-                        HookRuntime.log(
-                            "RASTER 解锁淡出 系统动画结束（实测 ${elapsed}ms，FADE_MS=$FADE_MS，" +
-                                "真值=${if (usedExternal) "miwallpaper alpha(最低 ${(minExt * 1000).toInt()}‰)" else "时间驱动"}）",
-                        )
-                    }
-                    lastA = a
-                    applyAlphaTo(scs, a)
-                    if (a > 0.01f && !done) {
-                        h.postDelayed(this, 16)
-                    } else {
+                    // 主判据 = 系统锁屏态（`isFadingAway()` 的 `stateRef` 重启后可能恒 null）
+                    val unlocked = elapsed >= 300L && queryKeyguardLocked(null) == false
+                    val switched = (sawFading && fading == false) || unlocked ||
+                        elapsed >= FADE_MS + 600L
+                    if (switched) {
                         fadeTick = null
-                        if (a <= 0.01f) {
-                            // 淡出落地 ⇒ 开锁存窗口 + 翻转显示态（桌面份接手）。
-                            // 必须在 forceDraw 之前翻 —— 它自己的 activeMountIsLocked() 也要读这个值。
-                            fadeDoneAt = SystemClock.elapsedRealtime()
-                            showingDesktop = true
-                            // **先解冻，再补帧**：补帧可能阻塞（surface 不可见时），
-                            // 顺序反了就会把冻结标志一起锁死 —— 那正是"亮屏后一直静止"的成因。
-                            unfreezeTransition()
-                            // 桌面份在淡出开始时就已经写好了（同一帧）⇒ 这里通常**不用再画**。
-                            // 只有那次写失败、而且此刻亮屏（不阻塞）才兜底补一帧。
-                            if (!deskReady && screenOn()) forceDraw()
-                        }
+                        fadeDoneAt = SystemClock.elapsedRealtime()
+                        val locked = queryKeyguardLocked(null)
+                        showingDesktop = locked?.let { !it } ?: true
+                        mirrorToDesk = false
+                        unfreezeTransition()
+                        // 切过去补一帧：桌面份立刻换成"桌面成像"。
+                        // ⚠️ 这一帧可能出现「位置/缩放小跳」，真机看明显不明显再决定要不要过渡。
+                        forceDraw()
+                        HookRuntime.log(
+                            "RASTER 解锁镜像结束（实测 ${elapsed}ms，alpha 全程 1、两份都画）",
+                        )
+                    } else {
+                        h.postDelayed(this, 16)
                     }
                 }
             }
@@ -1458,6 +1619,32 @@ internal object RasterRenderer {
 
     private fun requestRaiseLocked(h: Handler) {
         if (runningKey == null) return
+        // 回锁屏复位：先掐掉仅锁屏档的解锁淡出（2026-11-26），否则它会继续把 alpha 拉回 0。
+        cancelUnlockFade()
+        // **应用时隐过锁屏份 ⇒ 这一次绕过所有闸抬回**（2026-11-26）：那一下是 `applyAlphaTo(0f)`
+        // 硬设、没有 `fadeDoneAt`，正常路径可能被灭屏闸/幂等挡掉 ⇒ 背景停在 0、只剩主体。
+        if (lockHiddenForDesktop) {
+            fadeDoneAt = 0L
+            pendingRaise = false
+            // 强制通道：现场证明 `applyAlphaTo` 会因 `currentAlpha` 脱节而早退（SC 停在 0）。
+            forceSetAlpha(lockScs, 1f)
+            RasterOverlay.resetAlpha()
+            // ⚠️ **灭屏态不能消耗标记**（2026-11-26 真机）：那时 `forceDraw` 会阻塞，只能抬 alpha；
+            // 若这里就清标记，亮屏进锁屏时 `currentAlpha` 已是 1 ⇒ 正常路径不补帧
+            // ⇒「alpha 1 + 空 buffer」⇒ 只看得见前景主体。
+            if (screenOn()) {
+                lockHiddenForDesktop = false
+                forceDraw()
+                HookRuntime.log(
+                    "RASTER 复位：应用时隐过锁屏份 → 抬回 1.0 + 补帧" +
+                        "（alpha=%.2f scs=${lockScs.size} frozen=$aodFrozen）"
+                            .format(currentAlpha),
+                )
+            } else {
+                HookRuntime.log("RASTER 复位：灭屏态只抬 alpha，标记保留、补帧等亮屏")
+            }
+            return
+        }
         // **AOD 里没有「锁屏界面」**（v1.20.5，2026-11-07）：这里同时是「锁存泵 ~817ms 落地」
         // 和「亮屏兜底」的必经之路。AOD 期间到达的复位只允许抬 GL 份（AOD 显示的就是它），
         // **绝不能碰景深主体** —— 主体由 `RasterOverlay.onEnterAod()` 淡到 0，被这里一拉就
@@ -1512,6 +1699,10 @@ internal object RasterRenderer {
             applyAlphaTo(scs, 1f)
             // 复位只写了 alpha，内容还是淡出前那一帧 ⇒ 必须重画（否则锁屏静止时永远是旧图）。
             forceDraw()
+        } else if (!showingDesktop && screenOn()) {
+            // **alpha 本来就是 1 也要补一帧**（2026-11-26）：应用时隐过、灭屏那趟只抬了 alpha，
+            // buffer 可能还是空的。只在锁屏态补（桌面态对不可见的锁屏 leash swap 会阻塞）。
+            forceDraw()
         }
     }
 
@@ -1531,6 +1722,8 @@ internal object RasterRenderer {
         // 正在跑淡出就先掐掉：它的 tick 每 16ms 用**自己记的** lastA 覆写 alpha，
         // 不掐的话我们抬到 1 会被下一帧拉回去（AOD 里 = 继续露系统壁纸）。
         cancelFade()
+        // 仅锁屏档的解锁淡出是另一条通道，同样要掐（2026-11-26）。
+        cancelUnlockFade()
         // 淡出是在 `fadeOutOnUnlock` 里 `freezeTransition()` 开的、跑完才解 —— 半路掐掉就
         // 永远停着，接下来 2s 的所有重绘都被闸掉（屏上停在旧帧）。必须在这里解（v1.20.6）。
         unfreezeTransition()
@@ -1635,22 +1828,179 @@ internal object RasterRenderer {
      */
     private fun applyAlphaTo(scs: List<android.view.SurfaceControl>, target: Float) {
         if (scs.isEmpty()) return
-        if (target > 0.01f && fadeDoneAt > 0L &&
+        // **MC 让路统一门**（v1.22.108）：只拦"抬"不拦"降"（同 SpatialRenderer 的口径）
+        val target2 = if (musicYielded && target > currentAlpha) currentAlpha else target
+        if (target2 > 0.01f && fadeDoneAt > 0L &&
             SystemClock.elapsedRealtime() - fadeDoneAt < FADE_LATCH_MS
         ) {
             pendingRaise = true
             handler?.let { scheduleRaisePump(it, 16L) }
             return
         }
-        if (target == currentAlpha) return
+        // 诊断（2026-11-26）：端点值（≈0 / ≈1）必须留痕 —— 现场 SF 里 `he-raster-lock` 的
+        // alpha 是 0，而软件 `currentAlpha` 是 1.00，两者脱节。这条日志能区分三种可能：
+        // 「没打 ⇒ a == currentAlpha 早退」「打 0→1 但 SF 仍 0 ⇒ sc 是死对象 / 事务没生效」
+        // 「打 1→1 ⇒ musicYielded 把目标压回」。只打端点，不刷屏。
+        if (target2 == currentAlpha) {
+            if ((target2 < 0.01f || target2 > 0.99f) && musicYielded) {
+                HookRuntime.log(
+                    "RASTER 设 alpha 被 MC 让路压回（目标 %.2f，当前 %.2f）"
+                        .format(target2, currentAlpha),
+                )
+            }
+            return
+        }
+        if (target2 < 0.01f || target2 > 0.99f) {
+            HookRuntime.log(
+                "RASTER 设 alpha：%.2f → %.2f（scs=${scs.size} musicYielded=$musicYielded）"
+                    .format(currentAlpha, target2),
+            )
+        }
+        runCatching {
+            // 诊断（2026-11-26）：`txAlpha` 没就绪时原来是**静默 return**，
+            // 结果「设 0 没生效 / 抬 1 没生效」都查不出来。必须留痕。
+            val t = txAlpha
+            if (t == null) {
+                HookRuntime.log(
+                    "RASTER 设 alpha 跳过：txAlpha 未就绪（目标 " +
+                        "%.2f，当前 %.2f）".format(target2, currentAlpha),
+                )
+                return
+            }
+            val tx = t.first.getConstructor().newInstance()
+            scs.forEach { t.second.invoke(tx, it, target2) }
+            t.third.invoke(tx)
+            currentAlpha = target2
+        }.onFailure {
+            HookRuntime.log("RASTER 设 alpha 失败：${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
+
+    // ─────────────── MC 让路 / 恢复的 0.15s 过渡（2026-11-14 用户定）───────────────
+
+    /** 过渡时长。 */
+    private val MUSIC_FADE_MS = 150L
+
+    /**
+     * **MC 全屏封面：已让路（锁屏份 alpha=0），但渲染器没停**（v1.22.105 改）。
+     *
+     * 从前是 `stopInternal`，代价是解锁到桌面那一下没有桌面份 ⇒ 跳系统原壁纸。
+     * 现在只淡锁屏组（`applyAlphaTo` 的作用域），桌面组一直是 1.0。
+     */
+    @Volatile private var musicYielded = false
+
+    /** 正在跑的过渡（中途反向要取消）。 */
+    private var musicFadeTick: Runnable? = null
+
+    /**
+     * **MC 全屏封面**：150ms 淡出后停渲染器（由 `HookEntry` 的 raster tick 调）。
+     *
+     * 用户 2026-11-14 定：MC 在锁屏全屏封面时整份关掉我们的层，退出封面再拉起；
+     * 关/开都走 150ms 过渡，别硬切。
+     */
+    fun fadeOutAndStop() {
+        ensureHandler().post {
+            if (runningKey == null) return@post
+            if (musicYielded) return@post
+            musicYielded = true
+            HookRuntime.log("RASTER MC 全屏封面 → ${MUSIC_FADE_MS}ms 淡掉锁屏份（渲染器不停）")
+            fadeAlphaTo(0f, null)
+        }
+    }
+
+    /** 退出封面：锁屏份淡回（渲染器一直在跑，不用重建）。 */
+    fun resumeFromMusic() {
+        if (!musicYielded) return
+        musicYielded = false
+        HookRuntime.log("RASTER MC 封面已撤 → 锁屏份淡回 1.0")
+        fadeAlphaTo(1f, null)
+    }
+
+    /** 150ms 线性渐变到 [target]，结束后回调。 */
+    private fun fadeAlphaTo(target: Float, then: (() -> Unit)?) {
+        musicFadeTick?.let { handler?.removeCallbacks(it) }
+        musicFadeTick = null
+        val from = currentAlpha
+        if (abs(from - target) < 0.001f) {
+            then?.invoke()
+            return
+        }
+        val t0 = SystemClock.elapsedRealtime()
+        val r = object : Runnable {
+            override fun run() {
+                val p = ((SystemClock.elapsedRealtime() - t0).toFloat() / MUSIC_FADE_MS)
+                    .coerceIn(0f, 1f)
+                applyAlphaTo(lockScs, from + (target - from) * p)
+                if (p < 1f) {
+                    handler?.postDelayed(this, 16L)
+                } else {
+                    musicFadeTick = null
+                    then?.invoke()
+                }
+            }
+        }
+        musicFadeTick = r
+        handler?.post(r)
+    }
+
+    /**
+     * **仅锁屏档解锁时的淡出**（2026-11-26）。只作用于 [lockScs]，走独立 tick。
+     *
+     * 镜像双画是给"两份都在"的全局档准备的；只有锁屏份时镜像没有对象，
+     * 而系统自己的淡出只作用于 miwallpaper 的 Surface ⇒ 不淡就是硬切。
+     */
+    private fun fadeOutLockedForUnlock() {
+        val h = ensureHandler()
+        cancelUnlockFade()
+        val from = currentAlpha
+        if (from <= 0.001f) return
+        val t0 = SystemClock.elapsedRealtime()
+        val r = object : Runnable {
+            override fun run() {
+                val p = ((SystemClock.elapsedRealtime() - t0).toFloat() / UNLOCK_FADE_MS)
+                    .coerceIn(0f, 1f)
+                applyAlphaTo(lockScs, from * (1f - p))
+                if (p < 1f) {
+                    h.postDelayed(this, 16L)
+                } else {
+                    unlockFadeTick = null
+                }
+            }
+        }
+        unlockFadeTick = r
+        h.post(r)
+    }
+
+    /** 掐掉解锁淡出（回锁屏 / AOD 抬 alpha 之前必须调，否则它会把 alpha 又拉回 0）。 */
+    private fun cancelUnlockFade() {
+        unlockFadeTick?.let { ensureHandler().removeCallbacks(it) }
+        unlockFadeTick = null
+    }
+
+    /**
+     * **强制设 alpha，绕过 [currentAlpha] 幂等**（2026-11-26）。
+     *
+     * 现场证据：`复位…（alpha=1.00）` 那行出现时**没有**对应的 `设 alpha` 日志，
+     * 而 SF 里 `he-raster-lock` 是 `a:0` —— `currentAlpha` 被渲染器重建/多次应用带回 1，
+     * SC 实际却停在 0，`applyAlphaTo` 的 `if (target2 == currentAlpha) return` 直接早退，
+     * 从此再也抬不回来（「第一次进锁屏只有主体」的根因）。
+     *
+     * 这条通道不查 `currentAlpha`、也不走 MC 让路门 —— 只给「应用时隐藏 / 进锁屏抬回」
+     * 这两个状态切换点用。
+     */
+    private fun forceSetAlpha(scs: List<android.view.SurfaceControl>, a: Float) {
+        if (scs.isEmpty()) return
         runCatching {
             val t = txAlpha ?: return
             val tx = t.first.getConstructor().newInstance()
-            scs.forEach { t.second.invoke(tx, it, target) }
+            scs.forEach { t.second.invoke(tx, it, a) }
             t.third.invoke(tx)
-            currentAlpha = target
+            currentAlpha = a
+            HookRuntime.log(
+                "RASTER 强制设 alpha：→ %.2f（scs=${scs.size}）".format(a),
+            )
         }.onFailure {
-            HookRuntime.log("RASTER 设 alpha 失败：${it.javaClass.simpleName}: ${it.message}")
+            HookRuntime.log("RASTER 强制设 alpha 失败：${it.javaClass.simpleName}: ${it.message}")
         }
     }
 
@@ -1734,6 +2084,8 @@ internal object RasterRenderer {
 
     /** 画当前组（共用 leash / 单档只有 1 份；全局非共用时也只有 1 份可见）。 */
     private fun drawAllFrames(): Boolean {
+        // **解锁镜像**（2026-11-15，照 Alive）：所有挂载目标都画，同一套参数。
+        if (mirrorToDesk) return drawEveryMount()
         val wantLocked = activeMountIsLocked()
         val group = mounts.filter { it.locked == wantLocked }.ifEmpty { mounts }
         if (group.isEmpty()) return false
@@ -1797,9 +2149,18 @@ internal object RasterRenderer {
 
     /** 画指定的一份（返回是否成功；失败计入 [swapErrors]）。 */
     private fun drawMount(m: Mount): Boolean {
-        val d = display ?: return false
-        val c = context ?: return false
-        val es = m.eglSurface ?: return false
+        // 诊断（2026-11-26）：原来的三个 `?: return false` 是**静默**的，日志里只看到
+        // 「切换补帧 耗时 1ms」却不知道为什么。这里留痕（只在缺件时打，不刷屏）。
+        val d = display
+        val c = context
+        val es = m.eglSurface
+        if (d == null || c == null || es == null) {
+            HookRuntime.log(
+                "RASTER 空绘制：display=${d != null} context=${c != null} " +
+                    "eglSurface=${es != null}（locked=${m.locked}）",
+            )
+            return false
+        }
         val t0 = SystemClock.elapsedRealtime()
         if (!EGL14.eglMakeCurrent(d, es, es, c)) {
             swapErrors++
@@ -1836,7 +2197,7 @@ internal object RasterRenderer {
         var dir: Float
         if (homeRunning) {
             fromIdx = homeFrom.coerceIn(0, n - 1)
-            toIdx = 0
+            toIdx = baseIndex.coerceIn(0, n - 1)
             t = homeProg
             dir = homeDir
         } else {
@@ -1844,17 +2205,31 @@ internal object RasterRenderer {
             var idx = f.toInt()
             if (idx > n - 1) idx = n - 1
             var frac = f - idx
-            if (idx >= n - 1) frac = 0f
-            fromIdx = idx
-            toIdx = (idx + 1).coerceAtMost(n - 1)
-            if (toIdx == fromIdx) frac = 0f
-            t = frac
+            // **递增 = 图号变大的方向**：开镜像恒递增；关镜像看 pan 符号。
+            // 关镜像往回翻时 f 是**递减**的，from/to 必须跟着换，否则会变成
+            // "从下一张擦回当前张"（起止图与方向都反 —— 2026-11-13 真机报的"出场不对"）。
+            val asc = baseIndex <= 0 || pan >= 0f
+            if (asc) {
+                if (idx >= n - 1) frac = 0f
+                fromIdx = idx
+                toIdx = (idx + 1).coerceAtMost(n - 1)
+                if (toIdx == fromIdx) frac = 0f
+                t = frac
+            } else {
+                // pos 从 idx+1 走向 idx ⇒ from = idx+1（旧图）、to = idx（新图），t 由 1→0。
+                fromIdx = (idx + 1).coerceAtMost(n - 1)
+                toIdx = idx
+                if (fromIdx == toIdx) frac = 0f
+                t = 1f - frac
+            }
             // 方向 = **累计角的符号**（参考项目同款），不是瞬时运动方向。
             // 同一侧活动时方向恒定；只有转过基点、到另一侧才翻 —— 而那时 t≈0、
             // 两边显示的是同一张整图 ⇒ 翻转无感知。之前的"段起点锁存 + 中途反向不翻"
             // 会让人往回推时擦除还按原方向跑（用户 2026-11-04 报的"和手反着来"）。
             dir = if (pan >= 0f) 1f else -1f
         }
+        // t=0 显示 from、t=1 显示 to（见 `RasterGlCore.FRAG` 的 mixFactor）。
+        // 极小时收成一张：两种配对都是"收 from"，所以不用分支。
         if (t <= 0.0005f) {
             toIdx = fromIdx
             t = 0f
@@ -1882,8 +2257,15 @@ internal object RasterRenderer {
         // ⚠️ 顺序不能反：先确保纹理在位（首次会现传并算出 cover 参数），再读 uv ——
         //    否则第一帧拿到的是恒等 uv，图会以拉伸的样子闪一下。
         // 顺手把邻居备好（已在缓存/在途是空操作）—— 下次转过去就不用现解。
-        preload(key, fromIdx + 1)
-        preload(key, fromIdx - 1)
+        // 2026-11-13：从 ±1 扩到 ±2（单组上限 16 张，甩快一点就会跨两张；
+        // 一张现解现裁 528ms，卡一下很明显）。内存代价见 [putPreloaded]。
+        // 中心取 from/to 里**较小**的那个：关镜像往回翻时 from = idx+1、to = idx，
+        // 用 from 当中心会漏掉 idx−2 那一侧。
+        val near = minOf(fromIdx, toIdx)
+        preload(key, near + 1)
+        preload(key, near + 2)
+        preload(key, near - 1)
+        preload(key, near - 2)
         val texF = textureFor(key, fromIdx, toIdx)
         val texT = if (toIdx == fromIdx) texF else textureFor(key, toIdx, fromIdx)
         val uvF = uvOf(fromIdx)
@@ -1901,8 +2283,9 @@ internal object RasterRenderer {
         GLES20.glUniform4f(uFromUv, uvF[0], uvF[1], uvF[2], uvF[3])
         GLES20.glUniform4f(uToUv, uvT[0], uvT[1], uvT[2], uvT[3])
         GLES20.glUniform1f(uDim, dim)
-        // 「过渡效果」四档：两条链共用同一份 shader ⇒ 参数含义唯一。
+        // 「过渡效果」五档：两条链共用同一份 shader ⇒ 参数含义唯一。
         // 周期 / 颗粒 / 屏宽都按像素传，shader 里不用 uv（AOD 的 5% leash 缩放不影响条纹粗细）。
+        // ⚠️ 周期按**当前 style** 现算：细线玻璃是 136.8px@1200，其余四档 19px。
         val sp = RasterGlCore.paramsOf(style)
         GLES20.glUniform1f(uStyle, style.toFloat())
         GLES20.glUniform1f(uTransWidth, RasterGlCore.VIVO_TRANS_WIDTH)
@@ -1912,7 +2295,10 @@ internal object RasterRenderer {
         GLES20.glUniform1f(uRefractionScale, sp.refract)
         GLES20.glUniform1f(uDispersionFactor, sp.dispersion)
         GLES20.glUniform1f(uShadowStrength, sp.shadow)
-        GLES20.glUniform1f(uStripePeriodPx, stripePeriodPx.coerceAtLeast(1f))
+        GLES20.glUniform1f(
+            uStripePeriodPx,
+            RasterGlCore.periodPxOf(style, screenW.toFloat()).coerceAtLeast(1f),
+        )
         GLES20.glUniform1f(uFrostCellPx, frostCellPx.coerceAtLeast(0.5f))
         GLES20.glUniform1f(uScreenW, screenW.toFloat().coerceAtLeast(1f))
         GLES20.glUniform1f(uScreenH, screenH.toFloat().coerceAtLeast(1f))
@@ -1954,7 +2340,9 @@ internal object RasterRenderer {
         val tex = upload(bmp)
         val bw = bmp.width
         val bh = bmp.height
-        bmp.recycle()
+        // 2026-11-26：**不再回收** —— 锁屏景深层（[RasterOverlay]）的色散要拿它当 RGB 源。
+        // 纹理已经复制进 GPU，这份 CPU 副本只服务 AGSL；池的淘汰见 [putPreloaded]。
+        putPreloaded(index, bmp)
         // cover 已经在 [loadBitmap] 里**按 CPU 裁好**了 ⇒ 纹理就是屏幕尺寸，uv 恒等。
         // （shader 里的 uFromUv/uToUv 留着给将来做缩放动画，现在恒等。）
         slotUv[target] = floatArrayOf(1f, 1f, 0f, 0f)
@@ -2042,16 +2430,43 @@ internal object RasterRenderer {
         }.apply { isDaemon = true }.start()
     }
 
-    /** 只保留最近两张，多的立刻回收。 */
+    /**
+     * 只保留最近 **4** 张（2026-11-13 从 2 扩上来：预取 ±2），多的回收。
+     *
+     * 每张 = 屏幕尺寸的 ARGB_8888，本机 1200×2670 ≈ 12.8MB ⇒ 上限约 51MB。
+     * 2026-11-26 起**不再「upload 完就回收」**：锁屏景深层的色散要拿同一份 Bitmap 当 RGB 源，
+     * 删掉 recycle 等于零重复解码、零重复存储。正在被采样的序号由 [pinBitmap] 保护。
+     */
     private fun putPreloaded(index: Int, bmp: Bitmap) {
         preloaded[index] = bmp
-        if (preloaded.size > 2) {
+        if (preloaded.size > PRELOAD_KEEP) {
             for (k in preloaded.keys.toList()) {
-                if (preloaded.size <= 2) break
-                if (k != index) preloaded.remove(k)?.recycle()
+                if (preloaded.size <= PRELOAD_KEEP) break
+                // pinned = 景深层正在采样（`BitmapShader` 指着它），recycle 会让当帧空白。
+                if (k != index && k !in pinned) preloaded.remove(k)?.recycle()
             }
         }
     }
+
+    /** 景深层正在用的序号（`from` / `to`）—— 淘汰时必须跳过。 */
+    private val pinned = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+
+    internal fun pinBitmap(index: Int) {
+        if (index >= 0) pinned.add(index)
+    }
+
+    internal fun unpinBitmap(index: Int) {
+        if (index >= 0) pinned.remove(index)
+    }
+
+    /**
+     * 给锁屏景深层当 **RGB 源**用的位图（与 GL 纹理同一份，屏幕尺寸、cover 已裁好）。
+     *
+     * 2026-11-26：主体只保留 alpha（`ALPHA_8`），色散的 RGB 全部从这里取 —— 省的是一份
+     * 「内容完全相同」的重复解码与 12.8MB/张。返回 null 表示还没加载好，上层应跳过这一帧。
+     */
+    internal fun sharedBitmap(index: Int): Bitmap? =
+        preloaded[index]?.takeIf { !it.isRecycled }
 
     private fun clearPreloaded() {
         for (b in preloaded.values) runCatching { b.recycle() }

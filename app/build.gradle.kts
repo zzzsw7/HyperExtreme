@@ -17,11 +17,14 @@ val keystoreProps = rootProject.file("keystore.properties").takeIf { it.exists()
 android {
     namespace = "com.frederic22.hyperextreme"
     compileSdk = 37
+    // miuix 0.9.5 的 AAR 元数据要求 minCompileSdk=37 / minCompileMinorSdk=2
+    //（`aar-metadata.properties` 里写死的，编译期检查、不影响运行行为）。
+    compileSdkMinor = 2
     buildToolsVersion = "37.0.0"
     ndkVersion = "28.2.13676358"
 
-    // 桌面桥（home_bridge）：native 子工程（libxposed API 102 native 入口），仅 arm64-v8a；
-    // libc++ 静态链接，避免运行期依赖 libc++_shared。
+    // native 子工程（仅 arm64-v8a）：现在只剩空间壁纸的 PatchMatch 填充（纯 C）。
+    // 2026-11-15 起「系统桌面桥」（home_bridge）随隐藏状态栏功能一并删除。
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -34,17 +37,12 @@ android {
         minSdk = 33
         targetSdk = 37
         // CI 构建可覆盖版本号：`-PheVersionCode=900123 -PheVersionName=ci.123`。
-        // 本地/发行构建不带这两个参数，行为与原来完全一致。
-        versionCode = (findProperty("heVersionCode") as String?)?.toInt() ?: 101
-        versionName = (findProperty("heVersionName") as String?) ?: "1.0 Beta1"
+        // 本地/发行构建不带这两个参数，回落到上游的版本号。
+        versionCode = (findProperty("heVersionCode") as String?)?.toInt() ?: 1101034
+        versionName = (findProperty("heVersionName") as String?) ?: "1.1 Beta1"
 
         ndk {
             abiFilters += "arm64-v8a"
-        }
-        externalNativeBuild {
-            cmake {
-                arguments.add("-DANDROID_STL=c++_static")
-            }
         }
     }
 
@@ -126,12 +124,13 @@ dependencies {
     implementation(libs.miuix.core)
     implementation(libs.miuix.ui)
     implementation(libs.miuix.icons)
-    // 底栏玻璃：改用 miuix 官方的 miuix-blur（AGSL 手写可分离高斯 + 自适应降采样），
-    // 不再用 kyant backdrop 的 RenderEffect.createBlurEffect 那条链。
+    // 玻璃底：miuix 官方的 miuix-blur（AGSL 手写可分离高斯 + 自适应降采样）。
     implementation(libs.miuix.blur)
-    // 悬浮底栏（从 HyperChanger 移植：Apache-2.0）用到的液态玻璃与形状库
-    implementation(libs.kyant.backdrop)
-    implementation(libs.kyant.shapes)
+    // 0.9.5 新增模块：下拉 / 弹窗 / 顶栏的 OS4 玻璃组件，以及它们依赖的材质与描边。
+    // 三件同版本、由 miuix-glass 以 api 传递；这里显式声明是为了让 EdgeStroke 等
+    // 直接 import 有稳定可见性。
+    implementation(libs.miuix.glass)
+    implementation(libs.miuix.material)
     // 空间壁纸的深度推理（Depth Anything V2 ViT-S int8）。
     // **完整版**：mobile（minimal build）缺 ConvInteger 等算子，实测跑不动这个模型，
     // 2026-10-22 用户决定退回完整版（so 17.8MB），模型直接用 `.onnx`。

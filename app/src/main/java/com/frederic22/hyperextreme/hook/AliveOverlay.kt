@@ -317,6 +317,22 @@ half4 main(float2 fragCoord) {
      * 幂等：host / key 没变就直接返回；变了才重建。系统每次状态变化都会走到 ⇒ 天然自愈。
      */
     fun ensure(host: ViewGroup) {
+        // ⚠️ 必须同时看开关（2026-11-14 真机发现）：只看 KEY 的话，Alive 关掉之后
+        // `alive_key` 还留在属性里（关闭时只把 active 置 0），这里会继续把系统景深主体
+        // 摘掉、把我们的主体插进 `keyguard_foreground_layer` —— 日志里
+        // `ALIVE 景深 已摘掉系统主体` 在 active=0 时还在刷，屏幕上就是"关了还留着东西"。
+        if (HookRuntime.systemProperty(AliveFlag.PROP_ACTIVE) != "1") {
+            runCatching { onDisabled() }
+            return
+        }
+        // ⚠️ 还要看**渲染器在不在跑**（2026-11-14 真机）：AOD 关掉 / 启动失败时
+        // `runningKey == null`，但 active 仍是 1、key 也还在 ⇒ 这里会把**上一帧的
+        // 人像位图**继续插在 `keyguard_foreground_layer` 上。用户看到的就是
+        // 「Alive 明明没在跑，锁屏上却还有我们的东西」，MC 的封面也会被它压住。
+        if (!AliveRenderer.isRunning()) {
+            runCatching { onDisabled() }
+            return
+        }
         val key = HookRuntime.systemProperty(AliveFlag.PROP_KEY)
         if (key.isEmpty()) return
         if (Looper.myLooper() == Looper.getMainLooper()) attach(host, key)
@@ -371,6 +387,18 @@ half4 main(float2 fragCoord) {
     }
 
     /** 清场：移掉我们的 View + **把系统主体插回去**（幂等）。 */
+    /**
+     * 锁屏状态变了（2026-11-19）：重绘一帧，让 [SubjectView.onDraw] 的闸门真正生效
+     * （`onDraw` 只在需要重绘时才跑，不 invalidate 的话上一帧会留在 RenderNode 里被通知中心捕走）。
+     */
+    fun onContentGateChanged() {
+        val v = view ?: return
+        mainHandler.post { runCatching { v.invalidate() } }
+    }
+
+    /** 自检用（2026-11-22）：插进前景层的那个 View（没建 / 已 detach 就是 null）。 */
+    internal fun attachedView(): View? = view?.takeIf { it.isAttachedToWindow }
+
     fun onDisabled() {
         if (view == null && installedKey.isEmpty() && systemSubject == null) return
         if (Looper.myLooper() == Looper.getMainLooper()) disabledOnMain()
@@ -824,6 +852,10 @@ half4 main(float2 fragCoord) {
         }
 
         override fun onDraw(canvas: Canvas) {
+            // 内容闸门（2026-11-19）：解锁后通知中心的"包含下方"捕获**不尊重可见性**，
+            // 主体留在 RenderNode 里就会被连同背景一起取走（观感 = 通知中心出现主体层）。
+            // 非锁屏态一律不画，让这一帧的 RenderNode 是空的。见 [KeyguardContentGate]。
+            if (!KeyguardContentGate.allowDraw(this)) return
             val w = width.toFloat()
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return

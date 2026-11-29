@@ -123,7 +123,7 @@ class MaskPrefs(context: Context) {
         prefs.edit().putInt(KEY_RASTER_SCOPE, value).commit()
     }
 
-    /** 启用光栅壁纸锁屏景深（默认关）；**只对 LSPosed 模式有效**。 */
+    /** 光栅壁纸锁屏景深（默认关）；**只对 LSPosed 模式有效**。 */
     val rasterLockDepth: Boolean
         get() = prefs.getBoolean(KEY_RASTER_LOCK_DEPTH, false)
 
@@ -132,7 +132,7 @@ class MaskPrefs(context: Context) {
     }
 
     /**
-     * 启用 **Alive 壁纸**锁屏景深（默认关）—— 照光栅同一语义（2026-11-08）。
+     * **Alive 壁纸**锁屏景深（默认关）—— 照光栅同一语义（2026-11-08）。
      *
      * 开 = SystemUI 保留 `keyguard_foreground_layer`，把我们抠好的主体换上去；
      * 关 = 整层压掉（旧壁纸的人像不能浮在新图上）。
@@ -146,13 +146,15 @@ class MaskPrefs(context: Context) {
     }
 
     /**
-     * 光栅壁纸的**最大幅度角度**（度，15..45，默认 25）—— 2026-11-04 用户要求。
+     * 光栅壁纸的**最大幅度角度**（度，15..60，默认 25）—— 2026-11-04 用户要求。
      *
      * 语义：从第一张擦到最后一张需要的**横向转角**。值越大越"钝"（要转更多才换一张）。
+     * 2026-11-13 上限 45 → 60：单组上限升到 16 张，整段口径下每张 60/15 = 4°，
+     * 与原来 4 张（25/3 ≈ 8.3°）同一量级的手感。
      *
      * 默认 25 就是 `RasterGlCore.PAN_MAX_RAD` 的值 —— 加这个选项之前的唯一行为。
-     * 与视差页的「最大幅度角度」（`PARALLAX_GYRO_DEG_*`）量程 / 步进 / 默认完全一致，
-     * 但**存的是两个独立的值**：两条链的渲染目标不同，耦合在一起会互相改。
+     * 与视差页的「最大幅度角度」（`PARALLAX_GYRO_DEG_*`）**默认值 / 步进相同、量程不同**
+     * （视差仍是 15~45）：两条链存的是两个独立的值，耦合在一起会互相改。
      *
      * 生效时机与「生效范围」一致：生效中改只写 prefs，下一次「应用 / 跳转系统页」才下发。
      */
@@ -173,16 +175,22 @@ class MaskPrefs(context: Context) {
      * | 0 [RASTER_TRANSITION_DEFAULT] | 默认：纯擦除（对应 vivo 的 d2） |
      * | 1 [RASTER_TRANSITION_STRIPE] | 条纹玻璃：一维余弦法线 + 折射 + 色散 + 弱阴影（d1） |
      * | 2 [RASTER_TRANSITION_FROST] | 磨砂玻璃：二维噪声法线 + 折射，无阴影（d3） |
-     * | 3 [RASTER_TRANSITION_TWIST] | 条纹玻璃（扭曲变形）：强法线 + 强折射 + 强阴影 + 漫反射（d4） |
+     * | 3 [RASTER_TRANSITION_TWIST] | 条纹玻璃（扭曲变形）：强法线 + 强折射 + 强阴影 + 漫反射 |
+     * | 4 [RASTER_TRANSITION_FINE] | **细线玻璃**：d4 的真实贴图波形 —— 一个周期里只有一对紧挨的细纹，其余是长平缓区 |
+     *
+     * ⚠️ 3 和 4 **参数完全相同**（vivo `Draw4Configure` 那一组：bump 10 / refract 0.25 / shadow 0.5），
+     * 区别只在高度场：3 是等宽余弦，4 是 d4 贴图实测的「两段抛物线 + 谷底尖峰」。
+     * 所以视觉上 3 是「均匀条纹被强折射掰弯」，4 是「长短短长交替」。
      *
      * 只在**擦除带内**生效（vivo 口径），不是 MIUI moru 那种全屏条纹玻璃（见《99》§99.11）。
      * 2026-11-07 起是**纯渲染参数**：生效中改立即热更新并硬切归位一次，不再等下一次应用。
      */
     val rasterTransition: Int
-        get() = prefs.getInt(KEY_RASTER_TRANSITION, RASTER_TRANSITION_DEFAULT).coerceIn(0, 3)
+        get() = prefs.getInt(KEY_RASTER_TRANSITION, RASTER_TRANSITION_DEFAULT)
+            .coerceIn(0, RASTER_TRANSITION_MAX)
 
     fun setRasterTransition(value: Int) {
-        prefs.edit().putInt(KEY_RASTER_TRANSITION, value.coerceIn(0, 3)).commit()
+        prefs.edit().putInt(KEY_RASTER_TRANSITION, value.coerceIn(0, RASTER_TRANSITION_MAX)).commit()
     }
 
     /**
@@ -233,7 +241,7 @@ class MaskPrefs(context: Context) {
     }
 
     /**
-     * 空间壁纸「**启用空间壁纸锁屏景深**」（默认关，2026-10-29 用户要求）。
+     * 空间壁纸「**空间壁纸锁屏景深**」（默认关，2026-10-29 用户要求）。
      *
      * 开 = 主体层额外画进 SystemUI 窗口的 `keyguard_foreground_layer`，压在锁屏时钟**之上**
      * ⇒ 时钟被主体遮挡，出现"主体在时钟之前"的景深感。
@@ -453,20 +461,6 @@ class MaskPrefs(context: Context) {
     }
 
     /**
-     * 「打开多任务和文件夹时隐藏状态栏」（2026-10-16 加，v1.3.0 起覆盖文件夹，**默认关**）。
-     *
-     * 打开后：多任务页 / 文件夹打开时隐藏状态栏"内容"（时钟 / 系统图标 / 通知图标），回到桌面或打开应用即还原；
-     * 下拉（通知面板）不受影响。消费方是 `com.android.systemui` 进程里的 `hook/RecentsStatusBar`
-     * （触发信号 = 桌面经 `LauncherProxyService` 通知的 overview shown / hidden）。
-     */
-    val hideStatusBarInRecents: Boolean
-        get() = prefs.getBoolean(KEY_HIDE_STATUSBAR_IN_RECENTS, false)
-
-    fun setHideStatusBarInRecents(value: Boolean) {
-        prefs.edit().putBoolean(KEY_HIDE_STATUSBAR_IN_RECENTS, value).commit()
-    }
-
-    /**
      * 「强制锁屏元素深浅模式」主开关（2026-10-11 加，**默认关**）。
      *
      * 打开后，下面 6 个锁屏元素的「深浅档」不再看系统判定，而是由各自的 `forceTone*` 值决定：
@@ -543,7 +537,7 @@ class MaskPrefs(context: Context) {
         get() = prefs.getString(KEY_THEME_MODE, THEME_SYSTEM) ?: THEME_SYSTEM
 
     /**
-     * 「设置 → 外观 → 启用Monet颜色」开关（2026-11-07 加，默认关）。
+     * 「设置 → 外观 → Monet颜色」开关（2026-11-07 加，默认关）。
      *
      * 打开后主题配色改成**系统的 Monet 动态色**（miuix 的 `platformDynamicColors`，
      * 读 `android.R.color.system_accent*` / `system_neutral*` 再按 miuix 的调色板重算），
@@ -551,6 +545,76 @@ class MaskPrefs(context: Context) {
      */
     val monetColor: Boolean
         get() = prefs.getBoolean(KEY_MONET_COLOR, false)
+
+    /**
+     * 「隐藏主页激活卡片」（2026-11-25 用户要求，**默认关**）。
+     *
+     * 只在**模块已激活**时生效（未激活时那张卡是"为什么没生效"的唯一提示，不能藏）。
+     * 打开后主页不画状态卡，下方那条渐变模糊的满强度终点也随之下移
+     * 「激活卡高 + 一个卡片间距」（见 `HomeTab` 的 `HomeStatusCardBlockHeight`）。纯界面选项。
+     */
+    val hideHomeStatusCard: Boolean
+        get() = prefs.getBoolean(KEY_HIDE_HOME_STATUS_CARD, false)
+
+    /**
+     * 「主页背景同步应用状态」（2026-11-25 用户要求，**默认开**）。
+     *
+     * 开着时主页壁纸换成**正在应用**那条链的卡片封面（空间 / 光栅 / Alive，见 [HomeCover]）；
+     * 没在跑、视差、封面读不出来都回退内置的 `home_sample`。纯界面选项，不碰渲染。
+     */
+    val homeBgFollowApp: Boolean
+        get() = prefs.getBoolean(KEY_HOME_BG_FOLLOW_APP, true)
+
+    /**
+     * 「图片选择调用方式」（2026-11-26）：0 = 系统相册组件（默认）/ 1 = 系统文件管理组件。
+     *
+     * 背景见 [com.frederic22.hyperextreme.ui.ImagePick]：HyperOS 4 的部分机器上
+     * `ACTION_PICK_IMAGES` 不回结果，[com.frederic22.hyperextreme.ui.ImagePick.consume] 会自动
+     * 把它改成 1（= 等效用户手动改）。
+     */
+    val imagePickMode: Int
+        get() = prefs.getInt(KEY_IMAGE_PICK_MODE, IMAGE_PICK_PHOTO).coerceIn(0, 1)
+
+    /**
+     * 「自定义主页背景」的版本戳（2026-11-25，**0 = 没选**）。
+     *
+     * 图本身在 [HomeBg.customFile]；这里只存「选/没选 + 什么时候选的」，
+     * 用来驱动设置页那两行的显隐、以及主页重新解码。
+     */
+    val homeBgCustom: Long
+        get() = prefs.getLong(KEY_HOME_BG_CUSTOM, 0L)
+
+    /**
+     * 「自动检测更新」（2026-11-16，**默认关**）。
+     *
+     * 开着时：**每天（北京时间）首次进入模块**会去 Gitee 拉一次 `config.json`，
+     * 一天最多一次请求（日期闸门见 [updateLastAutoDate]，逻辑在 `MaskUiState.autoCheckUpdateOnce`）。
+     * 关着时「立即检测更新」仍然可用 —— 那是一次性动作，不受本开关影响。
+     */
+    val autoUpdateCheck: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_UPDATE_CHECK, false)
+
+    /**
+     * 「自动检测」最后执行那天的日期（北京时间 `yyyy-MM-dd`，空 = 从没查过）。
+     *
+     * ⚠️ 必须落 prefs：v1040005 用的是进程内布尔，进程一重启就归零 ⇒ 一天开 10 次查 10 次。
+     */
+    val updateLastAutoDate: String
+        get() = prefs.getString(KEY_UPDATE_LAST_AUTO, "") ?: ""
+
+    /**
+     * 上次已处理「模块更新」的 versionCode（**0 = 从未处理过**）。
+     *
+     * 用途：App 启动时与 `PackageManager.longVersionCode` 比对，不同就停用正在生效的壁纸
+     * （见 `MaskUiState.resetWallpapersIfUpdated`）。0 也视为「需要处理一次」——
+     * 全新安装没有 active 壁纸，`*Control.disable` 内部会早退，不会误弹。
+     */
+    val lastInstalledCode: Long
+        get() = prefs.getLong(KEY_LAST_INSTALLED_CODE, 0L)
+
+    fun setLastInstalledCode(value: Long) {
+        prefs.edit().putLong(KEY_LAST_INSTALLED_CODE, value).commit()
+    }
 
     // ---------------------------------------------------------------- 视差壁纸效果（2026-10-12 加）
 
@@ -893,6 +957,30 @@ class MaskPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_MONET_COLOR, value).commit()
     }
 
+    fun setHideHomeStatusCard(value: Boolean) {
+        prefs.edit().putBoolean(KEY_HIDE_HOME_STATUS_CARD, value).commit()
+    }
+
+    fun setHomeBgFollowApp(value: Boolean) {
+        prefs.edit().putBoolean(KEY_HOME_BG_FOLLOW_APP, value).commit()
+    }
+
+    fun setImagePickMode(value: Int) {
+        prefs.edit().putInt(KEY_IMAGE_PICK_MODE, value.coerceIn(0, 1)).commit()
+    }
+
+    fun setHomeBgCustom(stamp: Long) {
+        prefs.edit().putLong(KEY_HOME_BG_CUSTOM, stamp).commit()
+    }
+
+    fun setAutoUpdateCheck(value: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_UPDATE_CHECK, value).commit()
+    }
+
+    fun setUpdateLastAutoDate(value: String) {
+        prefs.edit().putString(KEY_UPDATE_LAST_AUTO, value).commit()
+    }
+
     /** 图片内容变化后调用，hook 侧靠它判断缓存是否过期。 */
     fun bumpRevision() {
         prefs.edit().putLong(KEY_REVISION, revision + 1L).commit()
@@ -930,6 +1018,17 @@ class MaskPrefs(context: Context) {
         prefs.registerOnSharedPreferenceChangeListener(listener)
     }
 
+    /**
+     * 注销 [registerListener] 注册的监听（2026-11-15）。
+     *
+     * [SharedPreferences] 内部只持弱引用，不注销也不会泄漏实例；但二级页进出频繁，
+     * 显式注销能让"关了页还收到回调"这件事在代码层面不可见 —— 免得以后有人误以为
+     * 回调还活着而在里面写状态。
+     */
+    fun unregisterListener(listener: SharedPreferences.OnSharedPreferenceChangeListener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
     companion object {
         /** Same string as HookRuntime.ACTION_CONFIG_CHANGED; kept here so this class need not import the hook package. */
         const val ACTION_CONFIG_CHANGED = "com.frederic22.hyperextreme.CONFIG_CHANGED"
@@ -963,7 +1062,7 @@ class MaskPrefs(context: Context) {
         const val KEY_SPATIAL_CANDIDATE_ORDER = "spatial_candidate_order"
         /** 空间壁纸生效范围（0 锁屏 / 1 桌面 / 2 全局）。 */
         const val KEY_SPATIAL_SCOPE = "spatial_scope"
-        /** 「启用空间壁纸锁屏景深」（默认关；关时渲染逻辑与加它之前完全一致）。 */
+        /** 「空间壁纸锁屏景深」（默认关；关时渲染逻辑与加它之前完全一致）。 */
         const val KEY_SPATIAL_LOCK_DEPTH = "spatial_lock_depth"
 
         /**
@@ -984,8 +1083,14 @@ class MaskPrefs(context: Context) {
         const val KEY_RASTER_TRANSITION = "raster_transition"
         const val KEY_RASTER_SETTLE = "raster_settle"
 
-        /** 「过渡效果」四档：0 默认 / 1 条纹玻璃 / 2 磨砂玻璃 / 3 条纹玻璃（扭曲变形）。 */
+        /** 「过渡效果」五档：0 默认 / 1 条纹玻璃 / 2 磨砂玻璃 / 3 条纹玻璃（扭曲变形）/ 4 细线玻璃。 */
         const val RASTER_TRANSITION_DEFAULT = 0
+
+        /** 第 5 档：细线玻璃（2026-11-26，vivo d4 的真实波形）。 */
+        const val RASTER_TRANSITION_FINE = 4
+
+        /** 档位上限（读 / 写 prefs 都夹到它）。 */
+        const val RASTER_TRANSITION_MAX = RASTER_TRANSITION_FINE
 
         /** 光栅组的显示顺序（逗号分隔的组 id）—— 应用 / 新建置顶后持久化，2026-11-05。 */
         const val KEY_RASTER_GROUP_ORDER = "raster_group_order"
@@ -998,9 +1103,15 @@ class MaskPrefs(context: Context) {
          */
         const val KEY_RASTER_FP = "raster_wallpaper_fp"
 
-        /** 光栅「最大幅度角度」量程与默认值（与视差页同名项一致：15~45°、步进 1°、默认 25°）。 */
+        /**
+         * 光栅「最大幅度角度」量程与默认值：15~60°、步进 1°、默认 25°。
+         *
+         * 上限 2026-11-13 从 45 抬到 60（用户定）：单组上限升到 16 张后，
+         * 保持「整段 = 这个角度」的语义下每张只有 60/15 = 4°，接近原来 4 张的手感。
+         * ⚠️ 视差页的同名滑块仍是 15~45，两条链的量程**故意不共享**。
+         */
         const val RASTER_ANGLE_MIN = 15
-        const val RASTER_ANGLE_MAX = 45
+        const val RASTER_ANGLE_MAX = 60
         const val RASTER_ANGLE_DEFAULT = 25
 
         /**
@@ -1065,8 +1176,6 @@ class MaskPrefs(context: Context) {
         const val KEY_AUTO_SCREEN_FLASH = "auto_screen_flash"
         /** 「使自定义锁屏按钮显示在上层」—— 作用到 `com.android.systemui` 的开关之一。 */
         const val KEY_LOCKSCREEN_BUTTON_TOP = "lockscreen_button_on_top"
-        /** 「打开多任务时隐藏状态栏」—— 消费方是 SystemUI 进程里的 `RecentsStatusBar`（默认关）。 */
-        const val KEY_HIDE_STATUSBAR_IN_RECENTS = "hide_statusbar_in_recents"
         /** 「强制锁屏元素深浅模式」—— 主开关 + 7 个元素各自的档位（0=保持系统判定/1=浅色/2=深色）。 */
         const val KEY_FORCE_TONE_MODE = "force_tone_mode"
         const val KEY_FORCE_TONE_STATUS_BAR = "force_tone_status_bar"
@@ -1092,8 +1201,26 @@ class MaskPrefs(context: Context) {
         const val KEY_ROOT_AVAILABLE = "root_available"
         const val KEY_THEME_MODE = "theme_mode"
         const val THEME_SYSTEM = "system"
-        /** 「启用Monet颜色」（2026-11-07）：关 = miuix 自带配色，开 = 系统动态色。 */
+        /** 「Monet颜色」（2026-11-07）：关 = miuix 自带配色，开 = 系统动态色。 */
         const val KEY_MONET_COLOR = "monet_color"
+        /** 「隐藏主页激活卡片」（2026-11-25）：仅模块已激活时生效，默认关。 */
+        const val KEY_HIDE_HOME_STATUS_CARD = "hide_home_status_card"
+        /** 「主页背景同步应用状态」（2026-11-25）：默认开，壁纸跟正在应用的那条链走。 */
+        const val KEY_HOME_BG_FOLLOW_APP = "home_bg_follow_app"
+
+        /** 「图片选择调用方式」：0 = 相册组件（默认）/ 1 = 文件管理组件。 */
+        const val KEY_IMAGE_PICK_MODE = "image_pick_mode"
+        const val IMAGE_PICK_PHOTO = 0
+        const val IMAGE_PICK_FILE = 1
+        /** 「自定义主页背景」的版本戳（2026-11-25）：0 = 没选，否则是选图时刻。 */
+        const val KEY_HOME_BG_CUSTOM = "home_bg_custom"
+        /** 「自动检测更新」（2026-11-16）：每天（北京时间）首次进模块查一次 Gitee，默认关。 */
+        const val KEY_AUTO_UPDATE_CHECK = "auto_update_check"
+        /** 自动检测最后执行那天的北京时间日期（`yyyy-MM-dd`），一天最多一次请求的闸门。 */
+        const val KEY_UPDATE_LAST_AUTO = "update_last_auto_date"
+
+        /** 上次已处理过「模块更新」的 versionCode（App 启动时检测，见 `MaskUiState.resetWallpapersIfUpdated`）。 */
+        const val KEY_LAST_INSTALLED_CODE = "last_installed_code"
         const val KEY_INJECTED_WALLPAPER = "injected_wallpaper_md5"
         const val KEY_WALLPAPER_SIZE = "wallpaper_size"
         const val KEY_DISPLAY_WALLPAPER_SIZE = "display_wallpaper_size"

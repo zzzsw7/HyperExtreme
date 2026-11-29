@@ -57,11 +57,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import kotlin.math.roundToInt
 import top.yukonga.miuix.kmp.theme.LocalDismissState
-import top.yukonga.miuix.kmp.window.WindowDialog
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Text
 import com.frederic22.hyperextreme.aicr.AicrVision
@@ -69,24 +69,59 @@ import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.RasterGroup
 import com.frederic22.hyperextreme.data.RasterStore
 import com.frederic22.hyperextreme.data.RunLog
+import com.frederic22.hyperextreme.hook.RasterGlCore
 import com.frederic22.hyperextreme.ui.nav.NavBarBottomGap
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.IconButton
+import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.basic.Close
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowBottomSheet
+import top.yukonga.miuix.kmp.glass.GlassBottomSheet
+import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
+import top.yukonga.miuix.kmp.blur.layerBackdrop
+import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 
-/** 一个光栅组最多几张（用户 2026-11-03 定：2~4 张，下限 2 是产品目标，导入阶段允许 1 张）。 */
-private const val MAX_ITEMS = 4
+/**
+ * 一个光栅组最多几张。
+ *
+ * 2026-11-13 用户定：4 → **16**（下限仍是 2，导入阶段允许 1 张）。
+ * 渲染链本来就按 `n` 算（`fValue` / 纹理环 / 预取都是通用的），这里只是产品上限。
+ */
+private const val MAX_ITEMS = 16
 
 /** 提交下限：不到 2 张不许点 ✓（新建、编辑同一套判定）。 */
 private const val MIN_ITEMS = 2
+
+/**
+ * **封面分批出图**（2026-11-13 用户要求）。
+ *
+ * 浮页的 content 只在 `visible=true` 时才组合（miuix `BottomSheetContentLayout` 的
+ * `popupHost(visible)` 里才建 Dialog），所以每次打开都是**冷启动**：16 张
+ * `rememberCover` 会同时发起解码（单张 1000×1777 ≈ 7MB），把 CPU 打满，
+ * 与弹出动画（spring 380ms）抢帧预算 ⇒ 图一多就看得出卡。
+ *
+ * 对策：先只解**一屏可见的量**（槽宽 0.36 屏宽 ⇒ 一屏 3 张，留 1 张余量），
+ * 之后每 [COVER_BATCH_MS] 补 [COVER_BATCH] 张 —— 约 0.4s 补齐，
+ * 动画期间最多 7 张在解。没轮到的卡只画底色（`CardImage` 空态本来就不画东西，
+ * 就绪后自带 0.15s 渐显，观感是"陆续浮现"）。
+ */
+private const val COVER_FIRST_BATCH = 4
+private const val COVER_BATCH = 3
+private const val COVER_BATCH_MS = 70L
+
+/**
+ * 「左右镜像展示」可以关闭的最少张数（2026-11-13 用户定）。
+ *
+ * 不足 3 张时「中点」没有意义（2 张时中点就是端点），开关置灰并强制按「开」渲染。
+ */
+private const val MIN_MIRROR_ITEMS = 3
 
 /**
  * 槽位尺寸 = 卡片流**中间态卡片**的 80%（用户 2026-11-04 定）。
@@ -187,6 +222,19 @@ internal fun RasterGroupSheet(
     var runningTask by remember { mutableStateOf<DepthTask?>(null) }
     // 这次弹出的系统选择器是不是「新建时自动拉起」的 —— 取消时要连浮页一起收回。
     var autoPickArmed by remember { mutableStateOf(false) }
+    /**
+     * 本次打开是「新建」还是「编辑」，**打开时的快照**（2026-11-18）。
+     *
+     * ⚠️ 不能用实时的 `group == null` 判断：`finish()` 末尾会调 `onDismiss()`，
+     * 页面那边立刻把 `editing` 置 null ⇒ 若 `finish` 被第二次调用（遮罩 tap 与下滑拖拽
+     * 两套手势都可能触发 `onDismissRequest`），`group` 已经是 null，就会误判成「新建取消」
+     * 走 `deleteGroup`，把**正在编辑的整组**删掉。
+     *
+     * 这与 [AliveGroupSheet] 的 `isNew` 参数同一个思路（那边由页面传入）。
+     */
+    var isNewGroup by remember { mutableStateOf(false) }
+    /** `finish()` 的幂等守卫：同一次打开里只允许收尾一次（原因见 [isNewGroup]）。 */
+    var finished by remember { mutableStateOf(false) }
     // 每次打开都重建一次工作副本：内容随 Dialog 关闭而销毁，不重建会拿到上上次的列表。
     LaunchedEffect(show, group?.id) {
         if (!show) return@LaunchedEffect
@@ -199,6 +247,8 @@ internal fun RasterGroupSheet(
         addedEver.clear()
         selectedName = null
         cacheVersion++
+        isNewGroup = group == null
+        finished = false
     }
 
     fun persist() {
@@ -218,10 +268,14 @@ internal fun RasterGroupSheet(
      * 真正的落盘与物理删除全部推迟到这一函数。
      */
     fun finish(save: Boolean = true) {
+        // 幂等：遮罩 tap 和下滑拖拽都可能在一次关闭里触发 onDismissRequest（见 isNewGroup 的说明）。
+        if (finished) return
+        finished = true
         val g = working
         if (g != null) {
             when {
-                !save && group == null -> RasterStore.deleteGroup(g)
+                // ⚠️ 用**打开时的快照**，不是实时 `group` —— 第一次收尾后页面已把 editing 置 null。
+                !save && isNewGroup -> RasterStore.deleteGroup(g)
                 // 取消：本次导入的一个都不留。用 [addedEver] 而不是 `names - original` ——
                 // 后者漏掉了"导入后又移除"的那些（它们既不在 names 也不在 original）。
                 !save -> addedEver.forEach { RasterStore.deleteItem(g, it) }
@@ -230,7 +284,8 @@ internal fun RasterGroupSheet(
                     persist()
                     // 新建的组排到第一个（2026-11-05）：顺序持久化在 `rasterGroupOrder` 里，
                     // 页面 onDismiss 的 reload 会按它重排。编辑已有组不动顺序。
-                    if (group == null) {
+                    // 用快照 isNewGroup（同 finish 开头的说明）。
+                    if (isNewGroup) {
                         val p = MaskPrefs(ctx)
                         p.setRasterGroupOrder(listOf(g.id) + p.rasterGroupOrder.filterNot { it == g.id })
                     }
@@ -258,6 +313,14 @@ internal fun RasterGroupSheet(
         // 兜底再截一刀：系统选择器那边已经按剩余空位限过张数了。
         val room = (MAX_ITEMS - names.size).coerceAtLeast(0)
         if (room == 0) return
+        // ⚠️ 文件管理组件（DocumentsUI）**没有「最大张数」的 extra**（`EXTRA_ALLOW_MULTIPLE` 只是
+        //    布尔开关）⇒ 用户能选 100 张，下面 `take(room)` 会静默丢掉多余的。相册组件走
+        //    `EXTRA_PICK_IMAGES_MAX`，由 photopicker 卡死、不会超 —— 所以显式判模式，
+        //    别让「文件管理组件」这句文案在相册路径上撒谎（2026-11-26 用户要求，只提示大概）。
+        //    ⚠️ 已知不处理：`take(room)` 在判重之前截断 ⇒ 重复图会占配额（用户再点一次空槽即可补齐）。
+        if (uris.size > room && ImagePick.isFileMode(ctx)) {
+            AppToast.show(ctx, "文件管理组件返回图片数大于限制，部分图片未导入")
+        }
         importing = true
         scope.launch {
             val r = withContext(Dispatchers.IO) {
@@ -405,7 +468,7 @@ internal fun RasterGroupSheet(
     // ───────────── 导入「遮罩 / 主体」（2026-11-04）─────────────
     //
     // 用户 2026-11-04：编辑 / 新建浮页里的「导入图片」改成「导入选中图片的遮罩或主体」，
-    // 批量的「导入图片」完全交给**空槽（= 新建卡）**负责 —— 有几个空位选几张，满 4 张没有空槽。
+    // 批量的「导入图片」完全交给**空槽（= 新建卡）**负责 —— 有几个空位选几张，满 16 张没有空槽。
     var maskBusy by remember { mutableStateOf(false) }
     /** 点「导入遮罩或主体」时选中的那张（回调里要用，不能依赖那一刻的 `selectedName`）。 */
     var maskTarget by remember { mutableStateOf<String?>(null) }
@@ -449,9 +512,8 @@ internal fun RasterGroupSheet(
         }
     }
 
-    val maskPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
+    val maskPicker = rememberLauncherForActivityResult(ImagePick.One()) { r ->
+        val uri = ImagePick.consume(ctx, r).firstOrNull()
         val name = maskTarget
         maskTarget = null
         if (uri != null && name != null) importMask(name, uri)
@@ -460,13 +522,13 @@ internal fun RasterGroupSheet(
     // 系统控件里能选几张 = 剩余空位（用户 2026-11-03 要求）。
     // `PickMultipleVisualMedia` 的 maxItems 在构造时校验必须 > 1，只剩 1 个空位时退回单选。
     val room = (MAX_ITEMS - names.size).coerceAtLeast(0)
-    val multiContract = remember(room) {
-        ActivityResultContracts.PickMultipleVisualMedia(room.coerceAtLeast(2))
+    val multiContract = remember(room) { ImagePick.Many(room.coerceAtLeast(2)) }
+    val multiPicker = rememberLauncherForActivityResult(multiContract) { r ->
+        handlePicked(ImagePick.consume(ctx, r))
     }
-    val multiPicker = rememberLauncherForActivityResult(multiContract) { handlePicked(it) }
-    val singlePicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { uri -> handlePicked(if (uri == null) emptyList() else listOf(uri)) }
+    val singlePicker = rememberLauncherForActivityResult(ImagePick.One()) { r ->
+        handlePicked(ImagePick.consume(ctx, r))
+    }
 
     // 新建流程：浮页与系统选图**同时**弹出（用户 2026-11-03）。
     //
@@ -476,10 +538,10 @@ internal fun RasterGroupSheet(
     //    是 `maxItems = 2`。自动拉起就发生在这一帧：`rememberLauncherForActivityResult` 内部是
     //    `rememberUpdatedState(contract)`，还没重组过，拿到的仍是旧 contract。
     //    新建一定是**空组**（room 恒 = MAX_ITEMS），所以这条路径单独用一个固定的 contract。
-    val freshContract = remember {
-        ActivityResultContracts.PickMultipleVisualMedia(MAX_ITEMS)
+    val freshContract = remember { ImagePick.Many(MAX_ITEMS) }
+    val freshPicker = rememberLauncherForActivityResult(freshContract) { r ->
+        handlePicked(ImagePick.consume(ctx, r))
     }
-    val freshPicker = rememberLauncherForActivityResult(freshContract) { handlePicked(it) }
 
     // 必须放在 launcher 注册之后才拿得到 picker；只在「新建 + 还没有图」时触发一次。
     LaunchedEffect(show, group?.id) {
@@ -491,10 +553,21 @@ internal fun RasterGroupSheet(
         )
     }
 
-    WindowBottomSheet(
-        show = show,
-        title = if (group == null) "新建光栅壁纸组合" else "编辑光栅壁纸组合",
+    // 玻璃浮页（miuix 0.9.5）：窗口级 WindowBottomSheet → 同层级 GlassBottomSheet。
+    // ⚠️ 它是 overlay（`renderInRootScaffold = true`），靠 Scaffold 的 popupHost 渲染，
+    // 所以调用点必须在 Scaffold 子树内（本函数由 RasterWallpaperPage 在页面 content 里调）。
+    // 采样层用 [LocalPageBackdrop]：popupHost 不在 `layerBackdrop` 子树里，浮页不会被录进去。
+    GlassBottomSheet(
         onDismissRequest = { finish(save = false) },
+        show = show,
+        backdrop = LocalPageBackdrop.current,
+        title = if (group == null) "新建光栅壁纸组合" else "编辑光栅壁纸组合",
+        // **横向 24dp**（beta01 的观感，2026-11-25 用户要求恢复）：
+        // rc01 把 `GlassBottomSheet` 的默认内边距单独抽成 `GlassBottomSheetDefaults.InsideMargin`
+        // 并砍到 `DpSize(12.dp, 0.dp)` ⇒ 卡片流左右各贴边 12dp，视觉上"更靠到边缘"。
+        // 这里写死旧值，不跟着上游默认走（上游若再改也不会把观感带跑）。纵向仍是 0：
+        // 顶部留白由覆盖式标题栏的 `innerPadding` 给，底部由内容自己的 `NavBarBottomGap` 给。
+        insideMargin = DpSize(24.dp, 0.dp),
         startAction = {
             IconButton(onClick = { haptic(); finish(save = false) }) {
                 SheetActionIcon(SheetIconKind.Close, "关闭")
@@ -503,7 +576,7 @@ internal fun RasterGroupSheet(
         endAction = {
             IconButton(onClick = {
                 haptic()
-                // 产品目标是 2~4 张（用户 2026-11-03）：不到两张不许提交。
+                // 下限 2 张（2026-11-03 定；上限 2026-11-13 升到 16）：不到两张不许提交。
                 // **新建和编辑走同一条判定** —— 编辑时删到只剩 1 张（或删空）也一样拦住，
                 // 不会顺手把整组删掉（用户 2026-11-04 要求）。
                 if (names.size < MIN_ITEMS) {
@@ -515,22 +588,41 @@ internal fun RasterGroupSheet(
                 SheetActionIcon(SheetIconKind.Check, "完成")
             }
         },
-    ) {
+    ) { innerPadding ->
+    // ⚠️ rc01（2026-11-25）起 `GlassBottomSheet` 的标题栏是**覆盖式**（内部固定
+    // `overlayHeader = true`）：header 浮在内容之上，`PaddingValues` 的 top = 实测 header 高度，
+    // **内容必须自己吃**（见下面 Column 的 `.padding(innerPadding)`），否则卡片流会顶到标题栏
+    // 下面 —— 这是升级 rc01 后「卡片流与标题栏重叠」的原因。
+    // 封面分批出图（2026-11-13）：打开瞬间只解前几张，其余按批次补（见 COVER_* 常量）。
+    // 状态放 content 内部 ⇒ Dialog 销毁即丢，下次打开重新从第一批开始（这正是要的）。
+    var readyCount by remember { mutableIntStateOf(COVER_FIRST_BATCH) }
+    LaunchedEffect(Unit) {
+        var n = COVER_FIRST_BATCH
+        while (n < MAX_ITEMS) {
+            delay(COVER_BATCH_MS)
+            n = (n + COVER_BATCH).coerceAtMost(MAX_ITEMS)
+            readyCount = n
+        }
+    }
     // 槽位尺寸 = 卡片流**中间态卡片**的 80%（用户 2026-11-04 定）。
     // 卡宽 = 屏宽 × 0.45，所以槽宽 = 屏宽 × 0.45 × 0.8；高度按屏幕比例 = 竖屏预览。
     val screen = rememberScreenSizePx()
     val density = LocalDensity.current
-    val slotW: Dp = with(density) { (screen.width * CARD_WIDTH_RATIO * SLOT_SCALE).toDp() }
+    val slotWPx = screen.width * CARD_WIDTH_RATIO * SLOT_SCALE
+    val slotW: Dp = with(density) { slotWPx.toDp() }
     val slotH: Dp = with(density) {
-        (screen.width * CARD_WIDTH_RATIO * SLOT_SCALE * screen.height / screen.width).toDp()
+        (slotWPx * screen.height / screen.width).toDp()
     }
-    val radius: Dp = slotW * CARD_RADIUS_RATIO
+    // 圆角 = 系统屏幕圆角 × 卡宽比（2026-11-27）。
+    val radius: Dp = with(density) { rememberCardRadiusPx(slotWPx, screen.width.toFloat()).toDp() }
     // 卡片底色（暗色下比浮页底亮一档，见 rememberCardSurface 的注释）。
-    val surfaceColor = rememberCardSurface()
+    val surfaceColor = rememberGlassCardSurface()
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            // 覆盖式标题栏留出的 top（rc01 起必须吃，见上面 lambda 的说明）。
+            .padding(innerPadding)
             // 底部留白与悬浮底栏一致（NavBarBottomGap = 26dp）。
             .padding(bottom = NavBarBottomGap),
     ) {
@@ -624,6 +716,11 @@ internal fun RasterGroupSheet(
                     .horizontalScroll(scroll),
                 contentAlignment = Alignment.CenterStart,
             ) {
+                // 卡内序号胶囊的「封面」标记（2026-11-13 用户要求）：
+                // 序号 = 槽位下标 + 1；**归位点那张**额外带「封面」二字（15 张 + 关镜像 ⇒ `8 封面`）。
+                // 归位点口径与渲染链**同一个函数**（`RasterGlCore.baseOf`）：镜像开 / 不足 3 张 ⇒ 第 1 张，
+                // 镜像关 + ≥3 张 ⇒ 中点。拖动换位时 `i` 变 ⇒ 胶囊随 `names` 顺序实时更新。
+                val baseIdx = RasterGlCore.baseOf(names.size, working?.mirror ?: true)
                 Row(
                     modifier = Modifier.padding(end = badgePad),
                     horizontalArrangement = Arrangement.spacedBy(SLOT_GAP),
@@ -653,6 +750,16 @@ internal fun RasterGroupSheet(
                                 radius = radius,
                                 selected = name != null && name == selectedName,
                                 surface = surfaceColor,
+                                // 分批出图：还没轮到这一张就先只画底色（见 COVER_* 常量）。
+                                loadCover = i < readyCount,
+                                // 序号胶囊：空槽（新建卡）**不显示**（用户明确「新建卡不用加」）。
+                                badgeText = if (name == null) {
+                                    null
+                                } else if (i == baseIdx) {
+                                    "${i + 1} 封面"
+                                } else {
+                                    "${i + 1}"
+                                },
                                 modifier = Modifier
                                     .zIndex(if (dragging) 1f else 0f)
                                     .graphicsLayer {
@@ -728,6 +835,71 @@ internal fun RasterGroupSheet(
             }
         }
 
+        // ── 左右镜像展示 ──（2026-11-13 用户要求）
+        //
+        // 位置：槽位行下方、景深按钮上方（与 Alive 编辑浮页「桌面与锁屏一致」同一套排版）。
+        // 语义：开 = 归位点第 1 张、左右两侧沿同一序列往后翻（= 加这个选项之前的行为）；
+        //       关 = 归位点取中点、两侧各走半边。详见 `RasterGlCore.baseOf`。
+        // 「至少三张才可关」：不足 3 张时中点没有意义 ⇒ 置灰、强制显示为开；
+        // 用户原来存的「关」不动，加回第 3 张自动恢复。
+        //
+        // 容器照 `AliveGroupSheet` 那三行：**看不见的卡片** —— `squircleClip(16dp)` 把 ripple
+        // 裁成卡片形，底色 = miuix `Button` 的默认容器色 `secondaryVariant`（= 下面「计算选中景深」
+        // 那些按钮的灰）。2026-11-13 用户指正：第一版只写了 Row，没有这层卡片。
+        val mirrorEnabled = names.size >= MIN_MIRROR_ITEMS
+        val mirrorChecked = if (mirrorEnabled) (working?.mirror ?: true) else true
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp)
+                .squircleClip(16.dp)
+                .background(rememberGlassCardSurface())
+                .clickable(enabled = mirrorEnabled) {
+                    haptic()
+                    val g = working ?: return@clickable
+                    working = g.copy(mirror = !g.mirror)
+                },
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "左右镜像展示",
+                        style = MiuixTheme.textStyles.headline1,
+                        // 不可点时标题一起变淡（照 Alive 浮页：只灰开关会显得文字还能点）。
+                        color = if (mirrorEnabled) {
+                            Color.Unspecified
+                        } else {
+                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        },
+                    )
+                    Text(
+                        text = "至少选三张图片才可关闭",
+                        style = MiuixTheme.textStyles.body2,
+                        // ⚠️ 不要 `copy(alpha = 1f)`：`onSurfaceVariantSummary` 自带约 60% 的黑。
+                        color = if (mirrorEnabled) {
+                            MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        } else {
+                            MiuixTheme.colorScheme.disabledOnSurface
+                        },
+                    )
+                }
+                Switch(
+                    checked = mirrorChecked,
+                    onCheckedChange = { on ->
+                        haptic()
+                        val g = working ?: return@Switch
+                        working = g.copy(mirror = on)
+                    },
+                    enabled = mirrorEnabled,
+                )
+            }
+        }
+
         // ── 景深主体 ──（2026-11-04）
         // 两行两列：上排「选中」的计算 + 删除，下排「所有」的计算 + 删除。
         // 行距 = 列距 = 12dp；样式 = 常规按钮底 + 彩色字（计算 primary / 删除 error）。
@@ -789,7 +961,7 @@ internal fun RasterGroupSheet(
         }
 
         // 用户 2026-11-04：批量的「导入图片」**整块删掉** —— 入口只留空槽（新建卡），
-        // 满 4 张时没有空槽，也就不需要「已到上限」的提示。
+        // 满 16 张时没有空槽，也就不需要「已到上限」的提示。
         // 这里换成本次需求的主角：给**选中的那一张**导入 / 更换遮罩或主体。
         val selHasSubject = sel?.let { s -> working?.subjectFileOf(s)?.isFile == true } == true
         TextButton(
@@ -815,7 +987,7 @@ internal fun RasterGroupSheet(
         // 「尺寸与壁纸不一致」（照搬 `MaskDetailActivity` 那条，用户 2026-11-04 要求）。
         // 正文按探测结果区分「遮罩 / 主体」；「确定」= 继续（遮罩天然缩放到原图、主体显式缩放）。
         val pm = pendingMask
-        WindowDialog(
+        AppGlassDialog(
             title = "尺寸与壁纸不一致",
             summary = if (pm == null) "" else {
                 val what = if (pm.probe.kind == RasterStore.SubjectKind.MASK) "遮罩" else "主体"
@@ -881,7 +1053,12 @@ private fun DepthButton(
         onClick = onClick,
         modifier = modifier,
         enabled = enabled,
-        colors = ButtonDefaults.buttonColors(contentColor = tint),
+        // 玻璃浮页：容器色换成与卡片 / 对话框按钮同源的 tonal（onBackground 6%/14%），
+        // 内容色保留调用方给的 tint（primary / error）—— 彩色字在淡底上反而更清楚。
+        colors = ButtonDefaults.buttonColors(
+            color = rememberGlassCardSurface(),
+            contentColor = tint,
+        ),
     ) {
         Text(
             text = if (running) "处理中…" else text,
@@ -907,6 +1084,10 @@ private fun SlotCard(
     radius: Dp,
     selected: Boolean,
     surface: Color,
+    /** 卡内底部的序号胶囊文案（null = 不显示；空槽恒 null）。 */
+    badgeText: String?,
+    /** 这一张的封面**现在要不要解码**（分批出图，见 `COVER_*` 常量）。false = 先只画底色。 */
+    loadCover: Boolean,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onRemove: () -> Unit,
@@ -918,11 +1099,19 @@ private fun SlotCard(
             radius = radius,
             modifier = modifier,
             surface = surface,
+            // 只有浮页里的新建卡需要描边（底色是 tonal，没有边就分不出边界）。
+            stroke = NEW_CARD_STROKE,
             onClick = onClick,
         )
         return
     }
-    val cover = rememberCover(file)
+    // 分批出图：还没轮到就传 null 进 `rememberCover` —— 里面是 `produceState(key)`，
+    // key 从空串变文件路径时会重启解码；所以从"底色"到"出图"不需要额外状态。
+    val cover = rememberCover(if (loadCover) file else null)
+    // 序号胶囊的玻璃（2026-11-13）：与一级页卡片流**同一套** —— 每张卡一个 backdrop，
+    // 磨的是这张卡自己的封面，胶囊画在层外（否则会把自己也画进 backdrop = 自模糊）。
+    val canBlur = remember { isRuntimeShaderSupported() }
+    val backdrop = if (canBlur) rememberLayerBackdrop { drawContent() } else null
     val stroke by animateColorAsState(
         targetValue = if (selected) MiuixTheme.colorScheme.primary else CARD_STROKE,
         animationSpec = tween(SLOT_STROKE_MS),
@@ -942,11 +1131,25 @@ private fun SlotCard(
             modifier = Modifier
                 .fillMaxSize()
                 .squircleClip(radius)
+                // 玻璃背景取卡片本体（封面 + 底色 + 描边），胶囊在外层、不进这个层。
+                .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
                 .background(surface)
                 .squircleStroke({ strokeW }, { stroke }, radius)
                 .clickable(onClick = onClick),
         ) {
             CardImage(cover, Modifier.fillMaxSize())
+        }
+        badgeText?.let { text ->
+            CoverBadge(
+                text = text,
+                backdrop = backdrop,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    // 小卡比一级页那张矮，8dp 比 12dp 的视觉留白比例更接近。
+                    .padding(bottom = 8.dp)
+                    // 卡片本体带 `squircleClip`（离屏 layer），不加会被盖在下面。
+                    .zIndex(1f),
+            )
         }
         if (badge > 0f) {
             val d = slotW * DELETE_CIRCLE_RATIO

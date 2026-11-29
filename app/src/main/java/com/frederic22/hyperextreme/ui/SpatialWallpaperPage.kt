@@ -1,7 +1,10 @@
 package com.frederic22.hyperextreme.ui
 
+import android.content.SharedPreferences
 import android.graphics.RectF
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -37,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.frederic22.hyperextreme.data.MaskPrefs
+import com.frederic22.hyperextreme.data.WallpaperProc
 import com.frederic22.hyperextreme.hook.SpatialGlCore
 import com.frederic22.hyperextreme.data.SpatialControl
 import com.frederic22.hyperextreme.data.RunLog
@@ -60,7 +64,6 @@ import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
-import top.yukonga.miuix.kmp.window.WindowDialog
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
@@ -83,7 +86,7 @@ import top.yukonga.miuix.kmp.basic.Button
  * 1. **图片卡**：无标题（用户指定），1:1 预览框 + 「选择/更换图片」「清空选择」**同一行**；
  * 2. **动作卡**：「生成深度缓存」+「立即替换」（后者用主题色，与视差页一致）；
  * 3. **参数调整**：卡外 `SmallTitle` + 一张卡两行 ——「**缓存推理分辨率**」（下拉栏，
- *    768 / 896 / 1024，默认 768，存 `MaskPrefs`）与「清除所有深度缓存」（右侧箭头、**无 summary**），
+ *    768 / 896 / 1024，默认 768，存 `MaskPrefs`）与「清除所有空间壁纸及缓存」（右侧箭头、**无 summary**），
  *    后者点击弹 `WindowDialog` 二次确认。
  */
 @Composable
@@ -118,13 +121,13 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     var shiftDir by remember { mutableFloatStateOf(0f) }
     var shiftFromPage by remember { mutableIntStateOf(-1) }
     var shiftToken by remember { mutableIntStateOf(0) }
-    // 「清除所有深度缓存」请求号（2026-11-07）：+1 交给卡片流播"全部缩小淡出 → 新建卡补位"。
+    // 「清除所有空间壁纸及缓存」请求号（2026-11-07）：+1 交给卡片流播"全部缩小淡出 → 新建卡补位"。
     var clearSeq by remember { mutableIntStateOf(0) }
 
     var shortSide by remember { mutableStateOf(prefs.spatialShortSide) }
     // 「空间壁纸生效范围」：0 锁屏（默认）/ 1 桌面 / 2 全局。**不影响层图生成**，只决定渲染器挂哪条 leash。
     var scopeChoice by remember { mutableStateOf(prefs.spatialScope) }
-    // 「启用空间壁纸锁屏景深」（2026-10-29）：默认关；关时渲染逻辑与加它之前完全一致。
+    // 「空间壁纸锁屏景深」（2026-10-29）：默认关；关时渲染逻辑与加它之前完全一致。
     // 生效时机与上面的「生效范围」一样 —— 生效中改只记下来，下一次替换才随属性一起推。
     var lockDepthChoice by remember { mutableStateOf(prefs.spatialLockDepth) }
 
@@ -158,6 +161,22 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     // **正在生效**的键（LSPosed 链）。服务模式的"在渲染哪张"在 target 文件里，单独记。
     var activeKey by remember { mutableStateOf(prefs.spatialKey) }
     var serviceTargetKey by remember { mutableStateOf(SpatialServiceTarget.readKey(ctx).orEmpty()) }
+
+    // **外部关闭的回灌**（2026-11-15）：换壁纸 / 关 AOD / 壁纸进程重启都会在**本进程的
+    // 另一条路径**里清掉 `spatial_active` + `spatial_key`，页面收不到 ⇒ 卡片一直显示「已应用」、
+    // 按钮还是「取消应用」，必须退出重进才刷新。监听 prefs 把本地状态跟上去。
+    val uiHandler = remember { Handler(Looper.getMainLooper()) }
+    DisposableEffect(Unit) {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            // `setSpatialActive` 一次 commit 两个键（active + key），监听 key 这一个就够。
+            if (key == MaskPrefs.KEY_SPATIAL_KEY) {
+                val next = prefs.spatialKey
+                uiHandler.post { if (activeKey != next) activeKey = next }
+            }
+        }
+        prefs.registerListener(listener)
+        onDispose { prefs.unregisterListener(listener) }
+    }
 
     /** 当前**居中选中**的候选；null = 新建卡居中（没有选中任何图）。 */
     val selected = candidates.getOrNull(focused - 1)
@@ -269,12 +288,14 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     }
 
     /**
-     * 开启空间壁纸（同步）。
+     * 开启空间壁纸 —— **真正的注入**。
      *
      * **关闭不再走这里**：统一交给 [SpatialControl.disable]（改 prefs → 推属性 → toast →
      * 重启 miwallpaper），因为视差页的「功能冲突提醒」也要用同一套关闭动作。
+     *
+     * 入口请走 [enableSpatial]（它先过一道「壁纸进程可注入」的闸门）。
      */
-    fun enableSpatial(key: String) {
+    fun enableSpatialNow(key: String) {
         prefs.setSpatialActive(key)
         activeKey = key
         // 应用即置顶，但**只写顺序、不动当前列表**（2026-11-05 用户明确）：
@@ -339,6 +360,17 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                 if (version.usable) prefs.setSpatialWallpaperFp(version.value)
             }
         }.apply { isDaemon = true }.start()
+    }
+
+    /**
+     * 「应用」的入口（2026-11-15）：先确认壁纸进程处于**可注入**状态。
+     *
+     * 关闭空间壁纸会在 400ms 后杀一次 miwallpaper（重建壁纸层、清残留），这期间推属性等于让
+     * 新层刚 `reparent` 上去就被父 leash 一起销毁 —— 空间渲染器**没有** leash 自检，
+     * 不会自愈。所以：能直接注就同步注（点按零延迟），要等就提示后等，等完再注。
+     */
+    fun enableSpatial(key: String) {
+        WallpaperProc.applyWhenReady(ctx) { enableSpatialNow(key) }
     }
 
     /** 真正干活：深度 →（紧接着）生成层图。分层失败**不阻断**深度结果。 */
@@ -452,9 +484,10 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     ) { reload++ }
 
     val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        ImagePick.One(),
+    ) { r ->
+        val uri = ImagePick.consume(ctx, r).firstOrNull()
+            ?: return@rememberLauncherForActivityResult
         scope.launch {
             // 算 key + 把**原图原始字节**拷进缓存目录（不重编码、不缩放）。
             val k = withContext(Dispatchers.IO) {
@@ -527,7 +560,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     }
 
     /**
-     * 「清除所有深度缓存」的动画收尾（2026-11-07）：卡片流让所有非新建卡播完 200ms
+     * 「清除所有空间壁纸及缓存」的动画收尾（2026-11-07）：卡片流让所有非新建卡播完 200ms
      * 缩小淡出后回调这里。**必须在这一帧同步清空列表** —— 新建卡的补位进度就是按
      * `candidates` 变空的那一帧创建的，先做 IO 再清会看到它先瞬移到中间、再滑回来。
      *
@@ -580,7 +613,17 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
         }
         if (loaded) {
             CoverCarousel(
-                items = candidates.map { CoverItem(it.key, it.cover, srcOf(it)) },
+                items = candidates.map {
+                    CoverItem(
+                        id = it.key,
+                        cover = it.cover,
+                        src = srcOf(it),
+                        // 状态胶囊（2026-11-13 用户要求）：深度 + 层图齐不齐 = 缓存算没算过。
+                        // 判据直接用 `hasLayers`（`layers/layer0.png` 在不在），**不看 `source`** ——
+                        // 早期缓存的组没有原图副本，但深度是算好的，那种也该显示「已计算缓存」。
+                        badge = if (it.hasLayers) "已计算缓存" else "未计算缓存",
+                    )
+                },
                 initialPage = if (candidates.isEmpty()) 0 else 1,
                 activeId = inUseKey,
                 deletingId = deletingId,
@@ -622,7 +665,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     }
                 },
                 onDeleteSettled = { commitDelete() },
-                // 「清除所有深度缓存」：卡片流负责让所有非新建卡缩小淡出、播完在这一帧回调。
+                // 「清除所有空间壁纸及缓存」：卡片流负责让所有非新建卡缩小淡出、播完在这一帧回调。
                 onClearSettled = { commitClearAll() },
                 // 推理期间**收起所有删除钮**（用户 2026-11-04）：一次 7~10s，
                 // 中途把正在算的那张删掉，结果就没处可写了。
@@ -677,13 +720,17 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     // 没选中 / 正在推理 / 生效中（会覆盖正在渲染的层图）⇒ 不可点。
                     // **判据与可点性保持原样**，这次只改配色。
                     enabled = selected != null && !busy && !locked,
-                    // 与光栅浮页的「计算选中景深」**完全同一个形态**（用户 2026-11-04）：
-                    // 只给常态的「正常底 + 主体字」，**禁用时的字色完全交给 miuix 默认**。
-                    // 于是「新建页（没选中）」与「生成中（busy）」这两种不可点状态会自动置灰，
-                    // 不需要自己判断是哪种禁用 —— 也不该自己传 disabledContentColor。
+                    // **改用主题色**（2026-11-23 用户定）。原来是 `surfaceContainerHigh` 灰底 +
+                    // primary 字，但 0.9.5 适配把页面 `surface` 改成 #F3F3F3 之后，禁用态的
+                    // 默认 `disabledSecondaryVariant` ≈ #EDEDED，与页面只差 6 级 ⇒ 按钮完全
+                    // 看不见（用户截图：生成深度缓存 / 处理中 与背景融为一体）。
+                    // 现在：常态 primary 底 + onPrimary 字；禁用态 30% 的 primary（淡蓝），
+                    // 既保留「不可点」的视觉暗示，也不会和背景融为一体。
                     colors = ButtonDefaults.buttonColors(
-                        color = MiuixTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MiuixTheme.colorScheme.primary,
+                        color = MiuixTheme.colorScheme.primary,
+                        contentColor = MiuixTheme.colorScheme.onPrimary,
+                        disabledColor = MiuixTheme.colorScheme.primary.copy(alpha = 0.3f),
+                        disabledContentColor = MiuixTheme.colorScheme.onPrimary.copy(alpha = 0.7f),
                     ),
                 ) {
                     Text(
@@ -785,7 +832,13 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                             isActive -> {
                                 SpatialControl.disable(ctx)
                                 activeKey = ""
-                                reload++
+                                // **不 reload**（2026-11-23 用户报）：`应用` 时
+                                // `enableSpatialNow` 已把 key 写进 `spatialCandidateOrder` 第一位
+                                // （「应用即置顶」，但那一刻刻意不重排）；取消后再重扫等于让
+                                // 新 order 立刻生效 ⇒ 卡片从原位跳到第一个。
+                                // 这里只清 `activeKey`：卡片上的「已应用」标记与按钮文案都按
+                                // `inUseKey` 算，会自动刷新；列表保持原位。
+                                // 「下次进页面置顶」仍由进入时的 `LaunchedEffect(reload)` 完成。
                             }
                             else -> {
                                 // 激活保险：未激活时点「应用」只会静默失败。
@@ -858,7 +911,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     }
                 },
             )
-            // 「缓存推理分辨率」（2026-10-22 用户要求，**排在「清除所有深度缓存」上面**）：
+            // 「缓存推理分辨率」（2026-10-22 用户要求，**排在「清除所有空间壁纸及缓存」上面**）：
             // 下拉栏 = 设置页「主题」那一套 `DropdownRow`（官方 `OverlayListPopup` 积木）。
             DropdownRow(
                 title = "缓存推理分辨率",
@@ -911,7 +964,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     pushTuning()
                 },
             )
-            // 「空间壁纸生效范围」（2026-10-28 用户要求，**排在「清除所有深度缓存」上面**）：
+            // 「空间壁纸生效范围」（2026-10-28 用户要求，**排在「清除所有空间壁纸及缓存」上面**）：
             // 锁屏（默认）/ 桌面 / 全局。**无 summary**（用户指定）。
             // 只决定渲染器挂哪条壁纸 leash，**不影响层图生成** ⇒ 切换不需要重算缓存。
             // 两条 leash 完全独立（真机探针：挂锁屏那条时锁屏可见、桌面不可见）。
@@ -936,13 +989,13 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     }
                 },
             )
-            // 「启用空间壁纸锁屏景深」（2026-10-29 用户要求，**排在「生效范围」下面**）：
+            // 「空间壁纸锁屏景深」（2026-10-29 用户要求，**排在「生效范围」下面**）：
             // 开 = 主体层再画一份进 SystemUI 窗口的 keyguard_foreground_layer，压在锁屏时钟之上；
             // **无 summary**（用户指定）；默认关；关时渲染逻辑与加它之前完全一致。
             // 生效时机同「生效范围」：生效中改只写 prefs，下一次替换才随属性推送 —— 同一条 toast。
             // 「生效范围 = 桌面」时它没有作用对象（桌面没有时钟），按用户要求**照常可点、静默无效果**。
             SwitchRow(
-                title = "启用空间壁纸锁屏景深",
+                title = "空间壁纸锁屏景深",
                 checked = lockDepthChoice,
                 // 系统壁纸服务模式下**不可用**（那是 hook 链的能力）⇒ 变灰，值保留
                 enabled = mountMode == MaskPrefs.SPATIAL_MOUNT_LSPOSED,
@@ -960,7 +1013,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
             )
         }
 
-        // 「清除所有深度缓存」**独立成一张卡**（2026-10-30 用户要求）+ 语义红 + 无箭头。
+        // 「清除所有空间壁纸及缓存」**独立成一张卡**（2026-10-30 用户要求）+ 语义红 + 无箭头。
         // 颜色用 `MiuixTheme.colorScheme.error`（miuix 规范：浅 #E94634 / 深 #F12522），
         // 不自造色值 —— 它会跟着深浅主题自动切换。
         Card(
@@ -971,7 +1024,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
             insideMargin = PaddingValues(0.dp),
         ) {
             BasicComponent(
-                title = "清除所有深度缓存",
+                title = "清除所有空间壁纸及缓存",
                 // **无 summary**（用户 2026-10-22 指定）。
                 summary = null,
                 titleColor = BasicComponentColors(
@@ -992,11 +1045,11 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     ClearCacheDialog(
         show = showClearConfirm,
         summary = when {
-            serviceRunning -> "清除后，深度缓存需重新生成。当前空间壁纸正在运行，" +
+            serviceRunning -> "所有空间壁纸及缓存将被清除。当前空间壁纸正在运行，" +
                 "点击“清除”后将自动恢复到系统默认壁纸。"
-            activeKey.isNotEmpty() -> "清除后，深度缓存需重新生成。当前空间壁纸正在运行，" +
+            activeKey.isNotEmpty() -> "所有空间壁纸及缓存将被清除。当前空间壁纸正在运行，" +
                 "点击“清除”后将自动关闭替换。"
-            else -> "清除后，深度缓存需重新生成。"
+            else -> "所有空间壁纸及缓存将被清除。"
         },
         onDismissRequest = { showClearConfirm = false },
         onConfirm = {
@@ -1022,7 +1075,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
         },
     )
 
-    // 「删除此图片？」确认框（2026-11-04，照搬光栅页「删除此搭配？」的形态）：
+    // 「删除此图片？」确认框（2026-11-04，照搬光栅页「删除此组合？」的形态）：
     // 标题 + 正文 + 取消 / 确认（**确认键用警示色**）。确认后才播缩小淡出，播完真删。
     SpatialDeleteDialog(
         show = pendingDelete != null,
@@ -1082,7 +1135,7 @@ private fun scopeLabel(v: Int): String =
     SPATIAL_SCOPE_LABELS.getOrElse(v) { SPATIAL_SCOPE_LABELS[0] }
 
 /**
- * 「删除此图片？」确认框（2026-11-04，照搬光栅页「删除此搭配？」）。
+ * 「删除此图片？」确认框（2026-11-04，照搬光栅页「删除此组合？」）。
  *
  * 结构照 [ClearCacheDialog]：`WindowDialog` + `SpaceBetween` + 两个 `TextButtonLike`，
  * **确认键用 miuix 警示主题色**（`colorScheme.error` 底 + `onError` 字）。
@@ -1093,7 +1146,7 @@ private fun SpatialDeleteDialog(
     onDismissRequest: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    WindowDialog(
+    AppGlassDialog(
         title = "删除此图片？",
         summary = "图片与深度缓存将被删除",
         show = show,
@@ -1128,7 +1181,7 @@ private fun SpatialDeleteDialog(
 }
 
 /**
- * 「清除所有深度缓存」的二次确认弹窗。
+ * 「清除所有空间壁纸及缓存」的二次确认弹窗。
  *
  * **正文走 `WindowDialog` 的 `summary` 参数**（miuix 官方正文位，自带官方字号 / 颜色 / 与标题的间距），
  * 不要自己在 `content` 里塞 `Text` —— 那样字号、行距、对齐都跟官方不一致。
@@ -1145,7 +1198,7 @@ private fun ClearCacheDialog(
     onDismissRequest: () -> Unit,
     onConfirm: () -> Unit,
 ) {
-    WindowDialog(
+    AppGlassDialog(
         title = "请确认",
         summary = summary,
         show = show,
@@ -1169,7 +1222,7 @@ private fun ClearCacheDialog(
                 TextButtonLike(
                     text = "清除",
                     // 警示色（用户 2026-11-04）：清缓存是不可恢复的破坏性操作，
-                    // 与「删除此搭配」同一档配色（`colorScheme.error` 底 + `onError` 字）。
+                    // 与「删除此组合」同一档配色（`colorScheme.error` 底 + `onError` 字）。
                     danger = true,
                     onClick = {
                         onConfirm()

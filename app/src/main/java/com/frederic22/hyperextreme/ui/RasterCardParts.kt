@@ -3,6 +3,8 @@ package com.frederic22.hyperextreme.ui
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.util.Size
+import android.view.RoundedCorner
+import android.view.View
 import android.view.WindowManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -11,6 +13,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.animation.core.animateFloatAsState
@@ -33,14 +36,19 @@ import androidx.compose.ui.geometry.Size as GeomSize
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
@@ -48,6 +56,11 @@ import com.frederic22.hyperextreme.data.RasterStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
+import top.yukonga.miuix.kmp.basic.Text
+import top.yukonga.miuix.kmp.blur.Backdrop
+import top.yukonga.miuix.kmp.blur.BlendColorEntry
+import top.yukonga.miuix.kmp.blur.BlurDefaults
+import top.yukonga.miuix.kmp.blur.textureBlur
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Add
 import top.yukonga.miuix.kmp.squircle.SquircleDefaults
@@ -91,6 +104,14 @@ internal const val DELETE_BAR_WIDTH_RATIO = 0.44f
 /** 卡片**常态**内描边：1dp 纯黑 alpha 0.1。 */
 internal val CARD_STROKE = Color.Black.copy(alpha = 0.1f)
 internal val CARD_STROKE_WIDTH = 1.dp
+/**
+ * 「新建」卡在**玻璃浮页**上的描边（2026-11-18）。
+ *
+ * 比封面卡的 [CARD_STROKE]（黑 10%）更淡：新建卡底色已经压到 6%/14% 的 tonal，
+ * 用 10% 的黑边会显得"一圈灰框"，5% 只是给边界一个极轻的落点。
+ * ⚠️ 一级页卡片流**不加**描边 —— 那边底色是不透明实色，本来就有边界。
+ */
+internal val NEW_CARD_STROKE = Color.Black.copy(alpha = 0.05f)
 
 /** 删除钮出现/消失时长（一级页与浮页槽位共用，用户 2026-11-03 定 0.15s）。 */
 internal const val BADGE_FADE_MS = 150
@@ -140,6 +161,60 @@ internal fun rememberScreenSizePx(): Size {
     }
 }
 
+// ------------------------------------------------------------------ 圆角
+
+/**
+ * 屏幕物理圆角（px）——**卡片圆角 = 它 × 卡宽比**（2026-11-27）。
+ *
+ * ## 为什么不是固定比例
+ *
+ * 之前 `CARD_RADIUS_RATIO = 0.136`（卡宽 × 比例）是个经验值，换台圆角不同的设备就对不上：
+ * 卡片是「缩小的一屏」，圆角必须等比跟着屏幕走。小米锁屏编辑也是这么做的
+ * （`CombineEditView` 的圆角动画直接用 `deviceUtil.screenRadii()`）。
+ *
+ * ## API
+ *
+ * `Display.getRoundedCorner(int)` / `RoundedCorner.getRadius()` 都是 **API 31 公开接口，
+ * 不需要任何权限**（minSdk 正好 33），返回物理像素。
+ * 取四角里**非 0 的最小值**：折叠屏 / 异形屏四角可能不同，取小的更保守；
+ * 全为 0（无圆角设备 / 厂商没上报）⇒ 调用方退回 [CARD_RADIUS_RATIO]。
+ *
+ * 本机实测：四角都是 134px（44.7dp @3.0），与 `dumpsys display` 的 `roundedCorners` 一致。
+ */
+internal fun screenCornerRadiusPx(view: View): Float {
+    val display = view.display ?: return 0f
+    var best = 0f
+    for (pos in intArrayOf(
+        RoundedCorner.POSITION_TOP_LEFT,
+        RoundedCorner.POSITION_TOP_RIGHT,
+        RoundedCorner.POSITION_BOTTOM_RIGHT,
+        RoundedCorner.POSITION_BOTTOM_LEFT,
+    )) {
+        val r = runCatching { display.getRoundedCorner(pos)?.radius ?: 0 }.getOrDefault(0)
+        if (r > 0 && (best == 0f || r < best)) best = r.toFloat()
+    }
+    return best
+}
+
+/**
+ * 卡片的圆角（px）= 屏幕圆角 × (卡宽 ÷ 屏宽)。
+ *
+ * 卡片流 / 浮页槽位 / 锁屏遮罩 / 视差页 / 预览卡**全部走这里**，几何口径唯一。
+ * 屏幕圆角拿不到时退回旧口径（[CARD_RADIUS_RATIO]），保证任何设备都有圆角。
+ */
+@Composable
+internal fun rememberCardRadiusPx(cardWidthPx: Float, screenWidthPx: Float): Float {
+    val view = LocalView.current
+    return remember(view, cardWidthPx, screenWidthPx) {
+        val corner = screenCornerRadiusPx(view)
+        if (corner > 0f && screenWidthPx > 0f) {
+            corner * (cardWidthPx / screenWidthPx)
+        } else {
+            cardWidthPx * CARD_RADIUS_RATIO
+        }
+    }
+}
+
 // ------------------------------------------------------------------ 零件
 
 /** 卡片封面：异步解码、离开组合即释放（懒加载列表会回收不可见的 item）。 */
@@ -175,6 +250,27 @@ internal fun rememberCardSurface(): Color {
     }
 }
 
+/**
+ * 玻璃面上的卡片 / 内容容器底色（2026-11-18，miuix 0.9.5 玻璃浮页）。
+ *
+ * 官方 `guide/glass.md` 没有"玻璃上的内容卡片"专章，但官方所有玻璃组件内部的**内容层**
+ * 都是同一条做法 —— `onBackground` 的低透明度色调：
+ *  * `GlassDialogButton` Normal / Destructive 底 = `onBackground @ 15/255(浅) / 36/255(深)`；
+ *  * `GlassNavigationBar` 的 indicator 底 = `onBackground @ 6%(浅) / 12%(深)`；
+ *  * `GlassMaterials` 的颜色层也全是低 alpha 混合，没有不透明填充。
+ *
+ * 原来的 [rememberCardSurface] 是不透明实色（浅色往黑 lerp 6%、深色往白 lerp 14%），
+ * 铺在玻璃浮页上就是"贴了一块实心板"。**玻璃上用这个函数代替它**。
+ * ⚠️ 只有浮页（[RasterGroupSheet] / [AliveGroupSheet]）用它；一级页卡片流仍用
+ * [rememberCardSurface]（那里不是玻璃底，透明卡会融进页面）。
+ */
+@Composable
+internal fun rememberGlassCardSurface(): Color {
+    val cs = MiuixTheme.colorScheme
+    val isDark = cs.surface.luminance() < 0.5f
+    return cs.onBackground.copy(alpha = if (isDark) 36f / 255f else 15f / 255f)
+}
+
 /** 「新建」卡：深色底 + 蓝色圆形加号（视觉对齐系统锁屏编辑里的那张）。 */
 @Composable
 internal fun NewCard(
@@ -182,8 +278,15 @@ internal fun NewCard(
     cardH: Dp,
     radius: Dp,
     modifier: Modifier,
-    /** 卡片底色。默认 `surfaceContainerHigh`（一级页卡片流用这个就够），浮页传 [rememberCardSurface]。 */
+    /** 卡片底色。默认 `surfaceContainerHigh`（一级页卡片流用这个就够），浮页传 [rememberGlassCardSurface]。 */
     surface: Color = MiuixTheme.colorScheme.surfaceContainerHigh,
+    /**
+     * 描边色，`null` = 不画（默认）。
+     *
+     * 只有玻璃浮页传 [NEW_CARD_STROKE]：那边底色是低透明度 tonal，没有边就分不出卡片边界；
+     * 一级页卡片流底色是不透明实色，不需要。
+     */
+    stroke: Color? = null,
     /**
      * 能不能点。卡片流里只有居中的那张才可点（2026-11-05 用户要求）；
      * 浮页里这张卡不参与居中逻辑，保持默认的恒可点。
@@ -211,6 +314,13 @@ internal fun NewCard(
             .size(cardW, cardH)
             .squircleClip(radius)
             .background(surface)
+            .then(
+                if (stroke != null) {
+                    Modifier.squircleStroke({ CARD_STROKE_WIDTH }, { stroke }, radius)
+                } else {
+                    Modifier
+                },
+            )
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -413,6 +523,80 @@ internal fun CardImage(bitmap: Bitmap?, modifier: Modifier = Modifier) {
             // alpha 用 graphicsLayer 施加在**画出来的结果**上，不动布局与裁切。
             modifier = modifier.graphicsLayer { alpha = a },
             contentScale = ContentScale.Crop,
+        )
+    }
+}
+
+/**
+ * **平滑圆角（squircle）Shape** —— 给 miuix `textureBlur` / 投影层用（2026-11-13）。
+ *
+ * 从 `SpatialCropActivity` 的私有 `CropSquircleShape` 提上来：光栅二级页的状态胶囊也要
+ * 同一颗玻璃，两处必须**几何完全相同**，否则连圆角口径都会漂。
+ *
+ * 为什么不能用 `RoundedCornerShape`：miuix 的 `Button` 本体是 `squircleSurface`（SDF 平滑圆角）
+ * 画的，而 `textureBlur(shape = …)` 收普通 Compose `Shape` —— 普通圆角会让玻璃在四角
+ * **鼓出来一点**（2026-11-04 用户指出）。`extension = 0f` 与 miuix 内部调用一致。
+ */
+internal class SquircleShape(private val corner: Dp) : Shape {
+    override fun createOutline(
+        size: GeomSize,
+        layoutDirection: LayoutDirection,
+        density: Density,
+    ): Outline {
+        val path = Path()
+        path.addSquircleRect(
+            width = size.width,
+            height = size.height,
+            cornerRadius = with(density) { corner.toPx() },
+            extension = 0f,
+            squircleEnabled = true,
+        )
+        return Outline.Generic(path)
+    }
+}
+
+/**
+ * 封面卡内底部的**状态胶囊**（2026-11-13）：光栅 `16张 镜像开`、空间 `已计算缓存`、
+ * Alive `启航` / `留光` —— 文案由各页在 `CoverItem.badge` 里算好传进来，这里只管画。
+ *
+ * 放在**每张卡自己**的底部（不是页面级浮动层）⇒ 随卡片移动、一直显示。
+ * 纯展示：没有 `clickable`、没有 ripple（用户明确「不是拿来点的」）。
+ *
+ * 玻璃 = miuix `textureBlur`，`backdrop` 是**这张卡自己的封面**（`CoverCarousel` 里
+ * 每张卡各建一个，胶囊在 backdrop 层外）。叠色与文字按主题反色（用户 2026-11-13 定）：
+ * * 浅色主题：黑 **35%** 底 + **白字**
+ * * 深色主题：白 **35%** 底 + **黑字**
+ * AGSL 不可用时退回同一叠色的纯半透明底。
+ */
+@Composable
+internal fun CoverBadge(
+    text: String,
+    backdrop: Backdrop?,
+    modifier: Modifier = Modifier,
+) {
+    val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
+    val tint = if (dark) Color.White.copy(alpha = 0.35f) else Color.Black.copy(alpha = 0.35f)
+    val content = if (dark) Color.Black else Color.White
+    val shape = remember { SquircleShape(16.dp) }
+    val glass = if (backdrop != null) {
+        val colors = BlurDefaults.blurColors(
+            blendColors = listOf(BlendColorEntry(color = tint)),
+        )
+        modifier.textureBlur(
+            backdrop = backdrop,
+            shape = shape,
+            blurRadius = 18f,
+            colors = colors,
+        )
+    } else {
+        modifier.background(tint, shape)
+    }
+    Box(modifier = glass, contentAlignment = Alignment.Center) {
+        Text(
+            text = text,
+            style = MiuixTheme.textStyles.body2,
+            color = content,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
 }

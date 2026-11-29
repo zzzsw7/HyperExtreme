@@ -4,7 +4,7 @@ import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 
 /**
- * **Alive 的三态权威来源**（2026-11-08，参考 `alive分析/fork` 的 `AliveHooks`）。
+ * **Alive 的三态权威来源**（2026-11-08，参考 `analyse/alive分析/fork` 的 `AliveHooks`）。
  *
  * 挂 `ScrimController#updateScrims`，读它的 `mState`（`ScrimState` 枚举）：
  *
@@ -53,6 +53,9 @@ internal object AliveScrim {
                         val st = readState(chain.getThisObject()) ?: return r
                         if (st != last) {
                             last = st
+                            // MC 共存要用它判「现在是不是桌面态」（v1.22.104）：
+                            // `sCoverMode` 在解锁后仍是 true，桌面态必须**不让路**。
+                            runCatching { Coexist.noteScrim(st) }
                             runCatching { AliveRenderer.onScrimState(st) }
                         }
                         return r

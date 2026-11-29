@@ -2,7 +2,9 @@ package com.frederic22.hyperextreme.hook
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.SpatialFlag
 import io.github.libxposed.api.XposedInterface
@@ -62,10 +64,22 @@ internal object SpatialForegroundHider {
     private const val METHOD = "updateKeyguardElementsVisibility"
     private const val FIELD_FOREGROUND = "keyguardForegroundLayer"
 
+    /** 自检周期：2s。只比引用，开销可忽略。 */
+    private const val SELF_CHECK_MS = 2_000L
+
     /** 同一条日志只打一次（`updateKeyguardElementsVisibility` 调用很频繁）。 */
     private val logged = ConcurrentHashMap<String, Boolean>()
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    /** 最近一次 hook 到的 KeyguardPanelViewController，供音乐屏状态变化时重算。 */
+    @Volatile private var lastSelf: Any? = null
+
+    /** `Coexist` 订阅只装一次。 */
+    private var coexistHookInstalled = false
+
+    /** 内容闸门订阅只装一次（2026-11-19）。 */
+    private var contentGateInstalled = false
 
     // ── 开关读取（300ms 缓存：方法调用频繁，属性反射不宜每次付） ──
     @Volatile private var cacheAt = 0L
@@ -156,8 +170,99 @@ internal object SpatialForegroundHider {
             log("挂 $METHOD 失败：$it")
             false
         }
-        if (ok) log("已挂上（锁屏/全局档时接管 keyguard_foreground_layer）")
+        if (ok) {
+            log("已挂上（锁屏/全局档时接管 keyguard_foreground_layer）")
+            // 内容闸门（2026-11-19）：解锁后通知中心的"包含下方"捕获不尊重可见性 ⇒
+            // 状态一变就让三个主体 View 重绘一帧，`onDraw` 里的 [KeyguardContentGate.allowDraw]
+            // 会把这一帧画成空（RenderNode 里没有可被取走的内容）。
+            // 闸门本身通常在 HookEntry 里更早装好，这里再兜一次（幂等）。
+            KeyguardContentGate.install(module, loader)
+            if (!contentGateInstalled) {
+                contentGateInstalled = true
+                KeyguardContentGate.addListener { _, now ->
+                    SpatialOverlay.onContentGateChanged()
+                    RasterOverlay.onContentGateChanged()
+                    AliveOverlay.onContentGateChanged()
+                    // **回锁屏时主动补挂**（2026-11-22 用户报：连续快速「桌面 → 黑屏 → 锁屏」
+                    // 后三条链的景深主体层都不显示）。机制：锁屏前景层随锁屏树重建，我们的
+                    // `SubjectView` 随旧层销毁、系统那个 `deducted_image_view` 却仍是"已摘"态；
+                    // 而重新挂载的唯一入口 `updateKeyguardElementsVisibility` 在快速切态时
+                    // 可能只调一次、且在层还是 INVISIBLE 的时候 ⇒ `handle` 早退后无人补。
+                    // 这里派两次：下一帧（本次状态分发的布局走完）+ 200ms（锁屏树重建完）。
+                    if (now == KeyguardContentGate.STATE_KEYGUARD ||
+                        now == KeyguardContentGate.STATE_SHADE_LOCKED
+                    ) {
+                        mainHandler.post { runCatching { refresh() } }
+                        mainHandler.postDelayed({ runCatching { refresh() } }, 200L)
+                        // **把主体 alpha 抬回来**（2026-11-22 根因）：快速「桌面 → 黑屏 → 锁屏」时，
+                        // 灭屏那一刻 `doWallpaperBlackAnim(show=false)` 会把主体淡到 0
+                        // （`*Overlay.onEnterAod`），而亮屏回来的 `show=true` 可能整次调用被系统跳过
+                        // ⇒ 没人抬。真机日志：`onDraw … allowed=true shown=true a=0.00`，
+                        // 位图 / 尺寸 / 闸门全正常，只有 alpha 是 0。
+                        // 只在**屏幕真的亮着**时抬：AOD 里 `isInteractive=false`，绝不能抬。
+                        // 三条链一起（Alive 虽然强制 AOD 才用，但逻辑保持同步，避免下次又漏）。
+                        mainHandler.postDelayed({
+                            runCatching {
+                                if (!screenInteractive()) return@runCatching
+                                SpatialOverlay.resetAlpha()
+                                RasterOverlay.resetAlpha()
+                                AliveOverlay.resetAlpha()
+                            }
+                        }, 200L)
+                    }
+                }
+                startSelfCheck()
+            }
+            // MC 共存：音乐屏状态一变就重算一次（不能等下一次 hook 触发）
+            if (!coexistHookInstalled) {
+                coexistHookInstalled = true
+                Coexist.addListener {
+                    mainHandler.post { lastSelf?.let { runCatching { handle(it) } } }
+                }
+            }
+        }
         return ok
+    }
+
+    /**
+     * **主动重算一次前景层**（v1.22.101）。
+     *
+     * 什么时候必须调 —— **MC 让路后恢复**：`musicCoverOn` 翻 false 的那一瞬间，
+     * `Coexist.dispatchChanged` 会先调到这里，而**渲染器还没被 tick 拉起来**
+     * ⇒ `SpatialOverlay.active()` / `RasterOverlay.active()` 都是 false、
+     * `AliveOverlay.ensure()` 因 `!isRunning()` 直接 `onDisabled()`
+     * ⇒ 走「旧链」把整层压成 INVISIBLE（或把系统主体摘掉却没插回我们的）。
+     *
+     * 之后 tick 重新 `start()`，但 `updateKeyguardElementsVisibility()` 不会因此被系统调用
+     * ⇒ **景深主体永远回不来**（用户 2026-11-14：「三者恢复时我们的景深都没恢复」）。
+     * 所以三条链的 `startInternal` 末尾各调一次。
+     */
+    fun refresh() {
+        // 从没 hook 过（`lastSelf` 为空）= 系统还没算过可见性，此时层本来就是系统默认态
+        val self = lastSelf ?: return
+        mainHandler.post {
+            runCatching {
+                // `aliveDepthOn` 只在 `enabled()` 里算，且带 300ms 缓存 ⇒ 先清掉缓存重算，
+                // 否则拿着让路期间的旧值去判断「该接管还是该压掉」。
+                cacheAt = 0L
+                if (!enabled()) {
+                    SpatialOverlay.onDisabled()
+                    RasterOverlay.onDisabled()
+                    AliveOverlay.onDisabled()
+                    return@runCatching
+                }
+                // ⚠️ **先把层抬回 VISIBLE**：让路退出那一刻 `handle()` 已经走过「旧链」把它
+                // 压成 INVISIBLE 了，而 `handle()` 开头就有「不是 VISIBLE 就早退」的闸门
+                // ⇒ 不抬的话这里也是空转。抬完让 `handle()` 自己判断该接管还是该压掉。
+                val f = self.javaClass.getDeclaredField(FIELD_FOREGROUND)
+                    .apply { isAccessible = true }
+                (f.get(self) as? View)?.let {
+                    if (it.visibility != View.VISIBLE) it.visibility = View.VISIBLE
+                }
+                log("渲染器启动后主动重算前景层（MC 让路恢复）")
+                handle(self)
+            }
+        }
     }
 
     /**
@@ -176,9 +281,33 @@ internal object SpatialForegroundHider {
         // 把壁纸 leash 预放大到 1.05，AGSL 主体要跟着；自定义模式下 leash 是 1.0。
         // 放在 visibility 检查之前 —— 层不可见时也要把模式记下来。
         runCatching { syncLeashScale(self) }
-        val field = self.javaClass.getDeclaredField(FIELD_FOREGROUND).apply { isAccessible = true }
-        val layer = field.get(self) as? android.view.ViewGroup ?: return
-        if (layer.visibility != View.VISIBLE) return
+        val layer = readForeground(self) ?: return
+        lastSelf = self
+        // ⚠️ 顺序很关键（2026-11-14）：这一层平时被我们压成 INVISIBLE，
+        // 若把 MC 封面判断放在下面的 visibility 闸门之后，封面出现时闸门直接 return
+        // ⇒ 永远走不到放行分支，MC 的歌词 / 封面也就永远被压着。**先判封面，再判可见性**。
+        //
+        // 判据是 `Coexist.musicCoverOn` = **MC 真的把封面推上了锁屏壁纸**
+        // （`Main.sCoverMode && !keepsWallpaper()`），不是"有音乐屏的 View"——
+        // 后者只要媒体卡 / 岛在就成立，会把整条链白关掉（2026-11-14 用户指出）。
+        if (Coexist.musicCoverOn) {
+            SpatialOverlay.onDisabled()
+            // 光栅：**保留位图**（v1.22.108）—— 让路是高频短时事件，
+            // 释放后重新 attach 要读盘 + decode 1200×2670，人像会慢半拍。
+            RasterOverlay.onDisabled(keepBitmaps = true)
+            AliveOverlay.onDisabled()
+            AliveOverlay.detachSystemSubject(layer)
+            if (layer.visibility != View.VISIBLE) layer.visibility = View.VISIBLE
+            if (logged.putIfAbsent("music", true) == null) {
+                log("MC 封面在锁屏上：前景层保持 VISIBLE（不压封面 / 歌词）")
+            }
+            return
+        }
+        if (layer.visibility != View.VISIBLE) {
+            // 系统可能"先调方法、后设可见"（快速切态时尤其明显）⇒ 隔一拍再试，别永久放弃。
+            retryHandleLater(self)
+            return
+        }
 
         if (SpatialOverlay.active() || RasterOverlay.active()) {
             // 新链：我们的主体顶替系统主体 ⇒ 把系统那个 ImageView **从父容器摘掉**（问题 2：
@@ -214,17 +343,118 @@ internal object SpatialForegroundHider {
             return
         }
         AliveOverlay.onDisabled()
-        // **绝不整层隐藏**（2026-11-13 真机问题）：HyperMusicCover 的歌词就挂在这一层里，
-        // 整层 INVISIBLE 会把歌词一起干掉 —— 表现为「锁屏进封面时背景对、歌词不出现」，
-        // 而且只有再进一次封面（HMC 重建歌词）才恢复。
-        // 这里只把系统那张景深主体摘掉，层本身保持原状（它管着模糊、解锁退场等）。
-        runCatching { SpatialOverlay.detachSystemSubject(layer) }
-        logOnce()
+        // ⚠️ 与我们的 2026-11-13 结论同向：整层 INVISIBLE 会把 HMC 的歌词一起干掉
+        // （表现为「锁屏进封面时背景对、歌词不出现」），所以两个分支都只 detachSystemSubject。
+        // **无景深：不压整层**（2026-11-23，issue #6）。
+        //
+        // 从前这里把整层设 INVISIBLE，用来顺手藏掉「系统主体 + 色带 + 装饰」。但这一层是**公共的**：
+        // HyperMusicCover 在「保留壁纸」模式下把歌词层也挂在这里，一压就连歌词一起消失
+        // （用户 2026-11-23 复现：Alive 不开锁屏景深 ⇒ 歌词空、不滚动；开景深 ⇒ 正常）。
+        // 现在与「有景深」分支统一：只 `detachSystemSubject`（它记了 parent/index/visibility，
+        // `onDisabled` 时会插回），层可见性完全交还系统 —— 我们不额外设 VISIBLE / INVISIBLE。
+        val detached = SpatialOverlay.detachSystemSubject(layer)
+        if (detached) logOnceNoDepth() else logNotDepthLayer()
     }
 
-    private fun logOnce() {
-        if (logged.putIfAbsent("hidden", true) == null) {
-            log("锁屏景深关：景深前景层已撤（keyguard_foreground_layer → INVISIBLE）")
+    /** 反射取 `keyguardForegroundLayer`（层会被锁屏树重建，别缓存）。 */
+    private fun readForeground(self: Any): ViewGroup? = runCatching {
+        self.javaClass.getDeclaredField(FIELD_FOREGROUND).apply { isAccessible = true }
+            .get(self) as? ViewGroup
+    }.getOrNull()
+
+    /** `handle` 早退的重试计数（1s 内最多 2 次，避免高频方法刷屏）。 */
+    @Volatile private var retryCount = 0
+
+    @Volatile private var lastRetryAt = 0L
+
+    /**
+     * 层还不可见时的延迟重试（2026-11-22）。
+     *
+     * `handle` 只由 `updateKeyguardElementsVisibility` 触发，而系统可能是"先调方法、后设可见"
+     * —— 尤其是快速「桌面 → 黑屏 → 锁屏」、锁屏树正在重建的那几帧。早退就永久放弃的话，
+     * 主体层会一直不显示（用户 2026-11-22 报）。
+     */
+    private fun retryHandleLater(self: Any) {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastRetryAt > 1000L) retryCount = 0
+        if (retryCount >= 2) return
+        retryCount++
+        lastRetryAt = now
+        mainHandler.postDelayed({
+            runCatching {
+                if (readForeground(self)?.visibility == View.VISIBLE) {
+                    retryCount = 0
+                    handle(self)
+                }
+            }
+        }, 80L)
+    }
+
+    /** 2s 自检只启动一次。 */
+    private var selfCheckStarted = false
+
+    /**
+     * 低频自检（2026-11-22）—— 兜「系统彻底不再调 `updateKeyguardElementsVisibility`」。
+     *
+     * 判据：锁屏态 + 层 VISIBLE + 当前在跑的链的主体 View 不在层里 ⇒ 补一次 [refresh]。
+     * 2s 一次、只比引用，开销可忽略；桌面态 / 层不可见时直接返回。
+     */
+    private fun startSelfCheck() {
+        if (selfCheckStarted) return
+        selfCheckStarted = true
+        val tick = object : Runnable {
+            override fun run() {
+                runCatching { selfCheckOnce() }
+                mainHandler.postDelayed(this, SELF_CHECK_MS)
+            }
+        }
+        mainHandler.postDelayed(tick, SELF_CHECK_MS)
+    }
+
+    private fun selfCheckOnce() {
+        val self = lastSelf ?: return
+        if (!enabled()) return
+        val s = KeyguardContentGate.state
+        if (s != KeyguardContentGate.STATE_KEYGUARD && s != KeyguardContentGate.STATE_SHADE_LOCKED) return
+        val layer = readForeground(self) ?: return
+        if (layer.visibility != View.VISIBLE) return
+        val expected = when {
+            SpatialOverlay.active() -> SpatialOverlay.attachedView()
+            RasterOverlay.active() -> RasterOverlay.attachedView()
+            aliveDepthOn -> AliveOverlay.attachedView()
+            else -> return
+        }
+        if (expected != null && expected.parent === layer) return
+        log("自检：锁屏态但主体 View 不在前景层 → 重新挂载")
+        refresh()
+    }
+
+    /**
+     * 屏幕是否真的亮着（非 AOD / 非灭屏）。
+     *
+     * AOD 时 `PowerManager.isInteractive` 是 false —— 这正是「不能把主体抬到 AOD 上」的判据。
+     * 拿不到 Context 时按 true 处理（宁可抬，不可漏）。
+     */
+    private fun screenInteractive(): Boolean = runCatching {
+        val app = HookRuntime.appContext() ?: return@runCatching true
+        (app.getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager)
+            .isInteractive
+    }.getOrDefault(true)
+
+    /** 无景深：已摘掉系统主体（层保持系统可见性）。 */
+    private fun logOnceNoDepth() {
+        if (logged.putIfAbsent("nodepth-detach", true) == null) {
+            log(
+                "无景深：已摘系统主体；前景层保持系统可见性" +
+                    "（不再压整层 —— 避免误伤 MC 歌词等第三方 View，issue #6）",
+            )
+        }
+    }
+
+    /** 无景深但这一层里没找到系统主体（不是景深层 / 已被别人处理）—— 只记一次。 */
+    private fun logNotDepthLayer() {
+        if (logged.putIfAbsent("nodepth-noop", true) == null) {
+            log("无景深：这一层里没有系统主体可摘，保持原样（不压整层）")
         }
     }
 
