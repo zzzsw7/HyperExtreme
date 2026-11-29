@@ -34,7 +34,7 @@ internal object RendererPollers {
     private var spLastKey: String? = null
     private var spLastScope = Int.MIN_VALUE
 
-    /** 封面让位中（图层隐藏、纹理保留）；用它区分"因为让位而停"与"用户关掉了"。 */
+    /** 封面让位中（锁屏份淡到 0、渲染器还在跑）；用它区分"因为让位"与"用户关掉了"。 */
     private var spYielded = false
     private var spCtxWarn = 0
     private var spTick = 0
@@ -44,6 +44,9 @@ internal object RendererPollers {
     private var raLastKey: String? = null
     private var raLastScope = Int.MIN_VALUE
     private var raTick = 0
+
+    /** 封面让位中（同 [spYielded]）。 */
+    private var raYielded = false
 
     // 2026-11-07：「过渡效果 / 停顿归位」改成运行中实时。首轮只记基线，不触发归位。
     private var raLastStyle = 0
@@ -60,6 +63,9 @@ internal object RendererPollers {
 
     /** 图片版本：换图不改 id，只靠 key/style 判不出变化。 */
     private var alLastVer: String? = null
+
+    /** 封面让位中（同 [spYielded]）。 */
+    private var alYielded = false
 
     /** 「息屏显示」总开关；跨进程读 Settings 有成本 ⇒ 每 8 个 tick 读一次。 */
     private var alAodOn = true
@@ -108,18 +114,20 @@ internal object RendererPollers {
         val key = if (propKey.isNotEmpty()) propKey
         else HookRuntime.remoteString(MaskPrefs.KEY_SPATIAL_KEY).orEmpty()
 
-        YieldGate.ensureStarted()
-        if (YieldGate.coverOn) {
+        // **封面让位：唯一来源 = [Coexist]**（2026-11-29，砍掉本 fork 的 YieldGate）。
+        // Coexist hook 了 MC 的 `enterCoverMode/exitCoverMode`（0 延迟），这里保留一次兜底判断
+        // ——它自己也会 5s 轮询一次；两者都幂等。
+        if (Coexist.musicCoverOn) {
             if (spLastKey != null && !spYielded) {
-                HookRuntime.log("SPATIAL 让位：封面模式中 → 隐藏图层（保留 $spLastKey/$spLastScope）")
-                SpatialRenderer.suspendForYield()
+                HookRuntime.log("SPATIAL 让位：封面模式中 → 淡掉锁屏份（渲染器不停，桌面份保留）")
+                SpatialRenderer.fadeOutAndStop()
                 spYielded = true
             }
             return
         }
         if (spYielded) {
-            HookRuntime.log("SPATIAL 让位结束 → 显示图层并补帧")
-            SpatialRenderer.resumeFromYield()
+            HookRuntime.log("SPATIAL 让位结束 → 锁屏份淡回")
+            SpatialRenderer.resumeFromMusic()
             spYielded = false
         }
         if (spTick <= 3) {
@@ -170,14 +178,20 @@ internal object RendererPollers {
                 RasterRenderer.applyRealtime(style, settle)
             }
         }
-        if (YieldGate.coverOn) {
-            if (raLastKey != null) {
-                HookRuntime.log("RASTER 让位：封面模式中 → 停止渲染器（属性保留 $raLastKey/$raLastScope）")
-                RasterRenderer.stop()
-                raLastKey = null
-                raLastScope = Int.MIN_VALUE
+        // 封面让位（2026-11-29 改）：来源统一为 [Coexist]，只淡锁屏份、不停渲染器
+        // —— 停掉的话解锁到桌面那一下没有桌面份 ⇒ 跳系统原壁纸。
+        if (Coexist.musicCoverOn) {
+            if (raLastKey != null && !raYielded) {
+                HookRuntime.log("RASTER 让位：封面模式中 → 淡掉锁屏份（渲染器不停）")
+                RasterRenderer.fadeOutAndStop()
+                raYielded = true
             }
             return
+        }
+        if (raYielded) {
+            HookRuntime.log("RASTER 让位结束 → 锁屏份淡回")
+            RasterRenderer.resumeFromMusic()
+            raYielded = false
         }
         if (raTick <= 3) {
             HookRuntime.log(
@@ -222,19 +236,20 @@ internal object RendererPollers {
             .toIntOrNull()?.takeIf { it in 0..2 } ?: MaskPrefs.SPATIAL_SCOPE_GLOBAL
         val style = HookRuntime.systemProperty(AliveFlag.PROP_STYLE).trim().toIntOrNull() ?: 0
         val ver = HookRuntime.systemProperty(AliveFlag.PROP_VER).trim()
-        // —— 封面让位：Alive 同样挂在壁纸 leash 上、全屏不透明 ——
-        // 与空间/光栅的差别只是要一并清掉 style/ver 基线：Alive 的 start 内部只读一次快照，
-        // 恢复时必须让它按当前属性重读，否则会拿旧样式重画。
-        if (YieldGate.coverOn) {
-            if (alLastKey != null) {
-                HookRuntime.log("ALIVE 让位：封面模式中 → 停止渲染器（属性保留 $alLastKey/$alLastScope）")
-                AliveRenderer.stop()
-                alLastKey = null
-                alLastScope = Int.MIN_VALUE
-                alLastStyle = Int.MIN_VALUE
-                alLastVer = null
+        // —— 封面让位：来源统一为 [Coexist]（2026-11-29）——
+        // 只淡锁屏份、不停渲染器：停掉的话解锁到桌面那一下没有桌面份 ⇒ 跳系统原壁纸。
+        if (Coexist.musicCoverOn) {
+            if (alLastKey != null && !alYielded) {
+                HookRuntime.log("ALIVE 让位：封面模式中 → 淡掉锁屏份（渲染器不停）")
+                AliveRenderer.fadeOutAndStop()
+                alYielded = true
             }
             return
+        }
+        if (alYielded) {
+            HookRuntime.log("ALIVE 让位结束 → 锁屏份淡回")
+            AliveRenderer.resumeFromMusic()
+            alYielded = false
         }
         if (alTick <= 3 || alTick % 120 == 0) {
             HookRuntime.log(

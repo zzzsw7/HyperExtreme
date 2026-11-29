@@ -360,9 +360,9 @@ internal object ParallaxBg {
      * —— 上升沿拆完层之后那个引用就是 null 了，下降沿就没得可用。
      */
     /**
-     * 封面让位边沿（2026-11-13）。**由 YieldGate.onCoverChanged 直接调用**。
+     * 封面让位边沿（2026-11-13 立，2026-11-29 改）。**由 [Coexist] 的监听器直接调用**。
      *
-     * 原来这里是一个独立线程每秒轮询 `YieldGate.coverOn`：常驻唤醒、且在低端机上会让
+     * 原来这里是一个独立线程每秒轮询让位状态：常驻唤醒、且在低端机上会让
      * 边沿最多晚 1 秒。现在闸门翻转当场回调，线程删掉。
      */
     fun onCoverChanged(on: Boolean) {
@@ -1420,7 +1420,7 @@ internal object ParallaxBg {
         // 封面让位中：任何"应用"都退化成拆除（幂等）。
         // 这一条同时兜住"让位期间恰好有视图入窗 / 有指令进来"的情况 —— 否则 [onViewAttached]
         // 会借自愈路径把层又插回去。真正的恢复由 [onCoverChanged] 的下降沿触发。
-        if (YieldGate.coverOn) {
+        if (Coexist.musicCoverOn) {
             runCatching {
                 removeBackdrop(context)
                 resetSubjectShift(context)
@@ -1522,7 +1522,7 @@ internal object ParallaxBg {
     private fun insertIfNeeded(anchor: View, treeSlot: ViewGroup? = null): View? {
         // 封面让位中绝不插入。`applyState` 已经拦了一层，这里是兜底 ——
         // 入窗自愈（onViewAttached）与指令路径都可能绕开 applyState 直接进来。
-        if (YieldGate.coverOn) return null
+        if (Coexist.musicCoverOn) return null
         val host: ViewGroup = treeSlot ?: windowRootOf(anchor) ?: return null
         val targetTree = treeSlot != null
         val existing = backdropRef?.get()

@@ -1401,7 +1401,8 @@ internal object SpatialRenderer {
         // 而 `resetAlpha` / `raiseLockedNow` / AOD 转场的抬 alpha 都要被压回当前值，
         // 否则会把 MC 的封面盖住（用户 2026-11-15：「AOD 恰好进封面时有概率不触发避让」）。
         val a = if (musicYielded && alpha > currentAlpha) currentAlpha else alpha
-        // **让位期间拒绝一切"抬 alpha"**（2026-11-13 真机问题，本 fork 的 YieldGate 通道）。
+        // **让位期间拒绝一切"抬 alpha"**（2026-11-13 真机问题）。2026-11-29 起主判据由上游
+        // [Coexist] 的 `musicYielded` 钳位接管（见上面那句）；这条 `suspended` 通道保留作回退。
         //
         // 症状：锁屏直接进封面时，背景仍是空间壁纸（封面被我们盖住），但歌词正常显示。
         // 原因：我们让位时把 alpha 压到 0，随后系统的亮屏/复位路径（`resetAlpha`、

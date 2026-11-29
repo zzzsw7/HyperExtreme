@@ -68,6 +68,14 @@ internal object Coexist {
     var musicCoverOn: Boolean = false
         private set
 
+    /**
+     * 0 延迟的 `enterCoverMode/exitCoverMode` hook 是否已装上（2026-11-29 增）。
+     * 装好之后 [tick] 只剩看门狗职责 ⇒ 从 [POLL_MS] 降到 [WATCHDOG_MS]，
+     * 省掉主线程那 3.3 次/秒的反射读（真机实测：钩子才是主信号）。
+     */
+    @Volatile
+    private var hooksInstalled = false
+
     /** 状态翻转的订阅者（渲染器改 alpha；前景层重算可见性）。 */
     private val listeners = CopyOnWriteArrayList<() -> Unit>()
 
@@ -94,6 +102,13 @@ internal object Coexist {
     private val MODE_METHODS = arrayOf("enterCoverMode", "exitCoverMode")
 
     private const val POLL_MS = 300L
+
+    /**
+     * 钩子装好之后的看门狗间隔（2026-11-29）：主信号已经是 `enterCoverMode/exitCoverMode`
+     * 的 hook（0 延迟），这里只防"MC 升级后钩子虽然装上但语义变了 / 漏了一次退出"。
+     * 从 300ms 放到 5s，主线程少 3.3 次/秒的反射读，观感与功能都不受影响。
+     */
+    private const val WATCHDOG_MS = 5_000L
 
     private var started = false
     private var tries = 0
@@ -218,7 +233,7 @@ internal object Coexist {
     private val tick = object : Runnable {
         override fun run() {
             runCatching { apply(rawCoverOn()) }
-            handler.postDelayed(this, POLL_MS)
+            handler.postDelayed(this, if (hooksInstalled) WATCHDOG_MS else POLL_MS)
         }
     }
 
@@ -296,6 +311,7 @@ internal object Coexist {
             }
         }
         if (ok > 0) {
+            hooksInstalled = true
             HookRuntime.log("MUSIC_COVER 已挂 $ok 个进出封面方法（0 延迟信号，轮询留作兜底）")
         } else {
             HookRuntime.log("MUSIC_COVER 没找到 ${MODE_METHODS.joinToString("/")}（继续靠轮询）")

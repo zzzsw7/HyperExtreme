@@ -277,8 +277,8 @@ class HookEntry : XposedModule() {
         // 只打日志、不改行为；验证完连同 AodClockProbe.kt 一起删。
         // 「空间壁纸 / 光栅 / Alive」三条渲染器开关轮询（2026-11-14 合并）：
         // 原来是三个常驻线程、每秒各唤醒一次；现在一条线程轮完三条链（见 [RendererPollers]）。
-        // 上游 v1.1 在空间那条线程里接了 [Coexist] 的封面让路；本 fork 的让路信号走
-        // YieldGate（HMC Enhanced 写 `hyperextreme_yield_cover`），所以保留合并版轮询。
+        // 上游 v1.1 在空间那条线程里接了 [Coexist] 的封面让路；本 fork 从 2026-11-29 起
+        // 也统一用它（原来的 YieldGate 已删除），所以保留合并版轮询。
         RendererPollers.start()
         // 「视差效果覆盖桌面」第二步：桌面主体层（TYPE_WALLPAPER 窗口）。
         // 拿 Context 的时机不稳定（SystemUI 里 currentApplication 有时还没就绪），
@@ -459,11 +459,16 @@ class HookEntry : XposedModule() {
         results["空间壁纸前景层"] = attempt("空间壁纸-锁屏前景层") {
             SpatialForegroundHider.install(this, loader)
         }
-        // 「封面让位」的**直接驱动**（2026-11-13）：闸门一翻就当场 hide/show 空间壁纸图层，
-        // 不必等三条轮询（最多多 100ms）。轮询里那几处判断保留作兜底，`suspend/resume` 幂等。
+        // 「封面让位」的**直接驱动**（2026-11-13 立，2026-11-29 改用上游 [Coexist]）：
+        // Coexist hook 了 MC 的 `enterCoverMode/exitCoverMode`（0 延迟），状态一变就当场
+        // 淡掉/淡回锁屏份，不必等三条轮询（轮询里那几处判断保留作兜底，两者都幂等）。
+        // 本 fork 原来的 YieldGate（读 Enhanced 写的 `hyperextreme_yield_cover`）已删除。
         runCatching {
-            YieldGate.onCoverChanged = { on ->
-                if (on) SpatialRenderer.suspendForYield() else SpatialRenderer.resumeFromYield()
+            val lastYield = java.util.concurrent.atomic.AtomicBoolean(false)
+            Coexist.addListener {
+                val on = Coexist.musicCoverOn
+                if (lastYield.getAndSet(on) == on) return@addListener
+                if (on) SpatialRenderer.fadeOutAndStop() else SpatialRenderer.resumeFromMusic()
                 // 视差那条链也走同一个边沿，不再需要自己的轮询线程。
                 runCatching { ParallaxBg.onCoverChanged(on) }
             }

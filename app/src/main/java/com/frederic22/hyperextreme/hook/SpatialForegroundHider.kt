@@ -121,7 +121,7 @@ internal object SpatialForegroundHider {
         // 封面让位期间必须放开这一层：HyperMusicCover 在封面模式下自己管主体的显隐，
         // 我们再把它压成 GONE 会和它的状态机打架（退出封面后主体可能回不来）。
         // 让位时三个渲染器都已停，系统壁纸（=封面）本身就在显示，这一层留着也无事。
-        val v = !YieldGate.coverOn && (spatialOn || rasterOn || aliveActive)
+        val v = !Coexist.musicCoverOn && (spatialOn || rasterOn || aliveActive)
         if (v != cacheValue) {
             log(
                 "开关 -> $v（空间=$spatialOn[$active/$scope] 光栅=$rasterOn[$rasterActive/$rasterScope] " +
