@@ -2662,7 +2662,9 @@ internal object SpatialRenderer {
         probeFading = fading
         probeCount++
         // currentAlpha 在 GL 线程写、这里在主线程读 —— 诊断用途，允许读到上一帧的值。
-        HookRuntime.log(
+        // 2026-11-29：降级成「详细日志」才打 —— 锁屏动画期间它每次比例变化（40ms 节流）都会打，
+        // 一次解锁能刷几十行，是模块日志量的主要来源之一。
+        HookRuntime.vlog(
             "SPATIAL 模糊探针 #$probeCount t=$now ratio=${"%.3f".format(ratio)}" +
                 " depth=${depthEffect?.let { if (it) 1 else 0 } ?: -1}" +
                 " fading=${if (fading) 1 else 0}" +
@@ -2910,7 +2912,8 @@ internal object SpatialRenderer {
         // 诊断：这一次补帧**是不是被 swap 阻塞了**。
         //   耗时小（<15ms）⇒ 渲染本身没问题，跳一定来自几何/系统动画；
         //   耗时长（几十 ms）⇒ 卡在等 SF 消费（说明那份 SC 此刻不可见、队列积压）。
-        HookRuntime.log(
+        // 2026-11-29：降到「详细日志」—— 每次锁屏/桌面切换都打一行，正常使用一天下来不少。
+        HookRuntime.vlog(
             "SPATIAL 切换补帧：画${if (locked) "锁屏" else "桌面"}份 耗时 ${cost}ms" +
                 "（锁屏帧 $swapLockFrames / 桌面帧 $swapDeskFrames / 失败 $swapErrors）",
         )
