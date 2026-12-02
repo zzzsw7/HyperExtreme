@@ -85,8 +85,9 @@ jobs:
           # 更新检查的主源：仓库根的 config.json。
           printf '{\n  "versionCode": %s,\n  "versionName": "%s"\n}\n' "$VCODE" "$VNAME" > config.json
           git add config.json
-          # 并进刚才那个 merge 提交：它的消息里已经有 [skip ci]，不会触发一次多余构建。
-          git commit --amend --no-edit
+          # 单独提交，不要 --amend：上游 tag 已经在本分支里时 merge 是 no-op，
+          # amend 会改掉上一个提交、把 push 变成 non-fast-forward。
+          git commit -m "release: $VNAME [skip ci]" || true
           # 合并结果 + 新版本号一起推回分支：tag 才不会指在旧提交上，下次也从最新代码合并。
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
