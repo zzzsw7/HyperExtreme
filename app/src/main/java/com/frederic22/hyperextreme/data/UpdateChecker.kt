@@ -46,18 +46,23 @@ object UpdateChecker {
 
     private const val TAG = "HX-UPDATE"
 
-    /** 主源：Gitee 镜像库根目录的 `config.json`（分支 `main`、文件名全小写 —— 三处都别改）。 */
+    /**
+     * 主源：本 fork 仓库根目录的 `config.json`（发版流水线每发一版就更新它）。
+     *
+     * 原来是作者的 Gitee 镜像；指向自己以后，提示的版本就是"我们自己构建的那个包"，
+     * 不会被引回原版。格式不变：`{"versionCode": N, "versionName": "..."}`。
+     */
     const val URL_GITEE =
-        "https://gitee.com/Frederic22/HyperExtreme/raw/main/config.json"
+        "https://raw.githubusercontent.com/zzzsw7/HyperExtreme/main/config.json"
 
     /** 兜底：GitHub 的 releases/latest（**网页地址**，不是 api.github.com）。 */
     private const val URL_GITHUB_LATEST =
-        "https://github.com/22Frederic/HyperExtreme/releases/latest"
+        "https://github.com/zzzsw7/HyperExtreme/releases/latest"
 
     /** 发布页（"选择平台"弹窗的三项，链接写死在模块内 —— 用户 2026-11-16 定）。 */
     const val RELEASE_QUARK = "https://pan.quark.cn/s/387bd3bae835"
     const val RELEASE_BAIDU = "https://pan.baidu.com/s/1YIsIfuvBsZwGOQDm40CAeA?pwd=4eid"
-    const val RELEASE_GITHUB = "https://github.com/22Frederic/HyperExtreme/releases"
+    const val RELEASE_GITHUB = "https://github.com/zzzsw7/HyperExtreme/releases"
 
     private const val TIMEOUT_MS = 8000
 

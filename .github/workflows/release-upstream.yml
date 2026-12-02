@@ -1,0 +1,175 @@
+name: Release on upstream release
+
+# 上游 22Frederic/HyperExtreme 发版后：把那个 release tag 合并进 main（我们的让位 /
+# 调参等改动都在 main），用 release 配置构建，发一个带签名 APK 的 release。
+#
+# 更新检查（UpdateChecker）读本仓库的 releases/latest 和 config.json，所以提示和下载
+# 都指向自己；两个源都在这一步一起更新。
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-upstream
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 上游 tag 形如 1.1Beta1(1101034)：括号里是它自己的 versionCode。
+          TAG=$(gh api 'repos/22Frederic/HyperExtreme/releases?per_page=10' \
+                  --jq '[.[] | select(.draft | not)][0].tag_name' 2>/dev/null || true)
+          gh api 'repos/22Frederic/HyperExtreme/releases?per_page=10' \
+            --jq '[.[] | select(.draft | not)][0].body // ""' > upstream-notes.md 2>/dev/null || : > upstream-notes.md
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          # 上游版本名（去掉末尾的 (code)）
+          NAME=$(printf '%s' "$TAG" | sed 's/([0-9]*)$//')
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          # 是否已经为这个上游 tag 发过版：看 release 正文里的 upstream: 行。
+          SEEN=0
+          if [ -n "$TAG" ] && gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
+               --jq '.[].body // ""' | grep -qxF "upstream: $TAG"; then
+            SEEN=1
+          fi
+          if [ -z "$TAG" ] || [ "$SEEN" = "1" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+          echo "upstream=$TAG"
+
+      - name: Merge upstream release
+        if: steps.upstream.outputs.skip == '0'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          git config user.name "release-bot"
+          git config user.email "release-bot@users.noreply.github.com"
+          git remote add upstream https://github.com/22Frederic/HyperExtreme.git || true
+          # 只合并上游发布出来的 tag，不跟 main。
+          # 不能 "git fetch --tags"：本仓库自己的 tag 会让 fetch 报 would clobber。
+          git fetch upstream "refs/tags/$TAG:refs/upstream-tags/$TAG" --force
+          if ! git merge --no-edit -m "Merge upstream $TAG [skip ci]" "refs/upstream-tags/$TAG"; then
+            echo "##[error]合并 $TAG 冲突，需要人工解冲突："
+            git diff --name-only --diff-filter=U
+            exit 1
+          fi
+
+      - name: Stamp version and push
+        if: steps.upstream.outputs.skip == '0'
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
+          NAME: ${{ steps.upstream.outputs.name }}
+        run: |
+          # 版本号：900000000 + epoch 分钟。比设备上现装的（9000xx）和上游的（1101034）
+          # 都大，Android 才肯覆盖安装；epoch 分钟保证每版单调递增。
+          EPOCH=$(($(date +%s) / 60))
+          VCODE=$((900000000 + EPOCH))
+          VNAME="$NAME ci.$EPOCH"
+          echo "VCODE=$VCODE" >> "$GITHUB_ENV"
+          echo "VNAME=$VNAME" >> "$GITHUB_ENV"
+          # 更新检查的主源：仓库根的 config.json。
+          printf '{\n  "versionCode": %s,\n  "versionName": "%s"\n}\n' "$VCODE" "$VNAME" > config.json
+          git add config.json
+          # 并进刚才那个 merge 提交：它的消息里已经有 [skip ci]，不会触发一次多余构建。
+          git commit --amend --no-edit
+          # 合并结果 + 新版本号一起推回分支：tag 才不会指在旧提交上，下次也从最新代码合并。
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+      - name: Set up JDK 21
+        if: steps.upstream.outputs.skip == '0'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # 与 build-apk.yml 相同的环境：显式装 platform 37 / build-tools 37 / NDK / CMake
+      # （模块里有 patchmatch 的 native 代码）。不用 android-actions/setup-android：
+      # 它在非交互环境里会卡在 SDK 许可确认。
+      - name: Android SDK / NDK / CMake
+        if: steps.upstream.outputs.skip == '0'
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          SDKM="$(ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          for pkg in "platform-tools" "ndk;28.2.13676358" "cmake;3.22.1"; do
+            echo "installing $pkg"
+            yes | "$SDKM" --install "$pkg" > /dev/null || echo "warn: $pkg install failed"
+          done
+          yes | "$SDKM" --channel=3 --install "platforms;android-37" "build-tools;37.0.0" > /dev/null \
+            || echo "warn: preview platform/build-tools not available via sdkmanager"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+
+      - name: Cache Gradle
+        if: steps.upstream.outputs.skip == '0'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-he-${{ runner.os }}-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties', 'gradle/libs.versions.toml') }}
+          restore-keys: gradle-he-${{ runner.os }}-
+
+      - name: Signing config
+        if: steps.upstream.outputs.skip == '0'
+        run: |
+          cat > keystore.properties <<'EOF'
+          storeFile=ci/debug.keystore
+          storePassword=android
+          keyAlias=androiddebugkey
+          keyPassword=android
+          EOF
+
+      - name: Build release
+        if: steps.upstream.outputs.skip == '0'
+        run: |
+          chmod +x gradlew          # 上游用 Windows 提交，gradlew 丢了可执行位
+          ./gradlew assembleRelease --no-daemon --stacktrace \
+            -PheVersionCode="$VCODE" \
+            -PheVersionName="$VNAME"
+
+      - name: Prepare asset
+        if: steps.upstream.outputs.skip == '0'
+        run: |
+          mkdir -p out
+          find app/build/outputs/apk/release -name '*.apk' -exec cp {} out/ \;
+          ls -l out
+
+      - name: Publish release
+        if: steps.upstream.outputs.skip == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: ${{ steps.upstream.outputs.tag }}
+        run: |
+          # tag 里必须带 (versionCode)：模块的更新检查就是从 tag 末尾解析它的。
+          RTAG="$VNAME($VCODE)"
+          RTAG="${RTAG// /-}"
+          if gh release view "$RTAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
+          {
+            echo "upstream: $UPSTREAM"
+            echo
+            echo "Built by this fork from upstream $UPSTREAM."
+            echo "versionCode: $VCODE"
+            echo
+            cat upstream-notes.md
+          } > notes.md
+          gh release create "$RTAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$VNAME" \
+            --notes-file notes.md \
+            out/*.apk
