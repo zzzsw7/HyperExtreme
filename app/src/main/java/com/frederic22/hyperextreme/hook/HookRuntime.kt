@@ -364,65 +364,6 @@ internal object HookRuntime {
      */
     private var remotePreferences: android.content.SharedPreferences? = null
 
-    /** 兜底通道：把模块 `shared_prefs/<name>.xml` 原文读回来（[XposedInterface.openRemoteFile]）。 */
-    private var remotePreferencesText: (() -> String?)? = null
-
-    fun bindRemotePreferences(preferences: android.content.SharedPreferences?) {
-        remotePreferences = preferences
-    }
-
-    fun bindRemotePreferencesFile(reader: () -> String?) {
-        remotePreferencesText = reader
-    }
-
-    // ---- 文件原文通道的缓存与"已废"标记（2026-11-18）
-
-    private var remoteTextAt = 0L
-    private var remoteTextValue: String? = null
-    private var remoteTextDead = false
-    private var remoteTextLogged = false
-
-    private const val REMOTE_TEXT_CACHE_MS = 500L
-
-    /**
-     * 读模块 `shared_prefs/<name>.xml` 原文：**带缓存，且失败一次就永久关闭这条通道**。
-     *
-     * 为什么（report-20261118 §2.3.2 实测）：LSPosed 的 `openRemoteFile` 对不合规/不存在的路径
-     * 会抛 RemoteException，并且是在**服务端**打一条 "Uncaught remote exception" 完整堆栈；
-     * 而这条通道原来在每次读开关时都被调用一次，于是 9 小时里刷出
-     * `Invalid path: shared_prefs/mask_swap.xml` **1090 条** + `JavaBinder` 未捕获远程异常 **430 条**。
-     * 开关值本来就有框架通道（`getRemotePreferences`）兜底，文件那条读不到不影响功能 ——
-     * 所以失败后直接放弃它，只留框架通道。
-     */
-    private fun remoteText(): String? {
-        if (remoteTextDead) return null
-        val reader = remotePreferencesText ?: return null
-        // One attempt at a time: at a cold start several hook points ask for a switch at once,
-        // and each of them used to try the file - four calls, four "Invalid path" stacks in the
-        // server's log for one process (verified 2026-11-18). Serialized, the first failure ends
-        // it for the rest.
-        synchronized(remoteTextLock) {
-            if (remoteTextDead) return null
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (remoteTextAt != 0L && now - remoteTextAt < REMOTE_TEXT_CACHE_MS) return remoteTextValue
-            val text = try {
-                reader()
-            } catch (error: Throwable) {
-                remoteTextDead = true
-                if (!remoteTextLogged) {
-                    remoteTextLogged = true
-                    log("远程 prefs 文件通道不可用（${error.javaClass.simpleName}），改用框架通道")
-                }
-                return null
-            }
-            remoteTextAt = now
-            remoteTextValue = text
-            return text
-        }
-    }
-
-    private val remoteTextLock = Any()
-
     /**
      * 读「解除景深遮挡限制」—— 只走 `getRemotePreferences`（不需要 Context）。
      *
@@ -432,16 +373,9 @@ internal object HookRuntime {
      * 那条路从未读到过内容，却在 SystemUI 里持续刷 `JavaBinder` 的 E 日志。
      */
     fun occlusionRemovedRemote(): Boolean {
-        // 两条通道**取或**：任一条说"开着"就算开着。某条通道读不到/过期只会返回 false，
-        // 不会把另一条的好消息盖掉（开关关着时两条都是 false，语义仍然正确）。
-        remotePreferences?.let { prefs ->
-            runCatching { prefs.getBoolean(MaskPrefs.KEY_DEPTH_OCCLUSION, false) }
-                .getOrDefault(false)
-                .let { if (it) return true }
-        }
-        val xml = remoteText() ?: return false
-        return Regex("name=\"${MaskPrefs.KEY_DEPTH_OCCLUSION}\"\\s+value=\"true\"")
-            .containsMatchIn(xml)
+        val prefs = remotePreferences ?: return false
+        return runCatching { prefs.getBoolean(MaskPrefs.KEY_DEPTH_OCCLUSION, false) }
+            .getOrDefault(false)
     }
 
     /**
@@ -450,14 +384,8 @@ internal object HookRuntime {
      * 给「强制锁屏元素深浅模式」当"hook 点拿不到 Context 时"的兜底 —— 那条链的主通道是
      * provider（见 `LockScreenTone`），这里只是免得某个覆盖点在极端情况下静默失效。
      */
-    fun remoteInt(key: String): Int? {
-        remotePreferences?.let { prefs ->
-            runCatching { if (prefs.contains(key)) prefs.getInt(key, 0) else null }
-                .getOrNull()
-                ?.let { return it }
-        }
-        val xml = remoteText() ?: return null
-        return Regex("name=\"$key\"\\s+value=\"(-?\\d+)\"").find(xml)?.groupValues?.get(1)?.toIntOrNull()
+    fun remoteInt(key: String): Int? = remotePreferences?.let { prefs ->
+        runCatching { if (prefs.contains(key)) prefs.getInt(key, 0) else null }.getOrNull()
     }
 
     /** 通用远程偏好读取（**boolean**），只走 `getRemotePreferences`。
@@ -478,28 +406,13 @@ internal object HookRuntime {
         return value
     }
 
-    /** 通用远程偏好读取（**String**）。文件原文优先（同 [remoteBoolean] 的理由），框架通道兜底。 */
-    fun remoteString(key: String): String? {
-        val xml = remoteText()
-        if (xml != null) {
-            Regex("name=\"$key\"\\s+value=\"([^\"]*)\"").find(xml)?.groupValues?.get(1)?.let { return it }
-        }
-        return remotePreferences?.let { prefs ->
-            runCatching { if (prefs.contains(key)) prefs.getString(key, null) else null }.getOrNull()
-        }
+    /** 通用远程偏好读取（**String**），只走 `getRemotePreferences`。 */
+    fun remoteString(key: String): String? = remotePreferences?.let { prefs ->
+        runCatching { if (prefs.contains(key)) prefs.getString(key, null) else null }.getOrNull()
     }
 
-    private fun readRemoteBoolean(key: String): Boolean? {
-        remoteText()?.let { xml ->
-            Regex("name=\"$key\"\\s+value=\"(true|false)\"")
-                .find(xml)?.groupValues?.get(1)?.let { return it.toBoolean() }
-        }
-        remotePreferences?.let { prefs ->
-            runCatching { if (prefs.contains(key)) prefs.getBoolean(key, false) else null }
-                .getOrNull()
-                ?.let { return it }
-        }
-        return null
+    private fun readRemoteBoolean(key: String): Boolean? = remotePreferences?.let { prefs ->
+        runCatching { if (prefs.contains(key)) prefs.getBoolean(key, false) else null }.getOrNull()
     }
 
     /** 读系统属性（`android.os.SystemProperties` 是 @hide，反射取）。读不到返回空串。 */
@@ -511,9 +424,6 @@ internal object HookRuntime {
     /** [remoteBoolean] 的短缓存（key → 时间戳 + 值）。 */
     private val boolCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, Boolean?>>()
     private const val REMOTE_BOOL_CACHE_MS = 300L
-
-    /** 诊断用：把 prefs 文件原文整段读出来（读不到返回 null）。 */
-    fun remotePrefsTextOrNull(): String? = remoteText()
 
     private var unlockAt = 0L
     private var unlockValue = false
@@ -1341,24 +1251,9 @@ internal object HookRuntime {
      * 为什么还要读文件原文：`getRemotePreferences` 拿到的句柄可能停在旧快照上，而 App 是刚
      * `commit()` 的新值；`openRemoteFile` 读原文永远是实时的（和景深开关那套是同一个思路）。
      */
-    private fun probeTokenRemote(): Long {
-        var token = 0L
-        remotePreferences?.let { prefs ->
-            runCatching { prefs.getLong(MaskPrefs.KEY_PROBE_TOKEN, 0L) }
-                .getOrDefault(0L)
-                .let { if (it > token) token = it }
-        }
-        val xml = remoteText()
-        if (!xml.isNullOrEmpty()) {
-            Regex("name=\"${MaskPrefs.KEY_PROBE_TOKEN}\"\\s+value=\"(\\d+)\"")
-                .find(xml)
-                ?.groupValues
-                ?.getOrNull(1)
-                ?.toLongOrNull()
-                ?.let { if (it > token) token = it }
-        }
-        return token
-    }
+    private fun probeTokenRemote(): Long = remotePreferences?.let { prefs ->
+        runCatching { prefs.getLong(MaskPrefs.KEY_PROBE_TOKEN, 0L) }.getOrDefault(0L)
+    } ?: 0L
 
     /**
      * 把抓到的壁纸尺寸回写给模块，带上**空间标记**。
