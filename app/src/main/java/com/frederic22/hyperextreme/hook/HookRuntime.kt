@@ -364,6 +364,10 @@ internal object HookRuntime {
      */
     private var remotePreferences: android.content.SharedPreferences? = null
 
+    fun bindRemotePreferences(preferences: android.content.SharedPreferences?) {
+        remotePreferences = preferences
+    }
+
     /**
      * 读「解除景深遮挡限制」—— 只走 `getRemotePreferences`（不需要 Context）。
      *
