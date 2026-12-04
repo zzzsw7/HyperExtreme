@@ -364,6 +364,9 @@ internal object HookRuntime {
      */
     private var remotePreferences: android.content.SharedPreferences? = null
 
+    /** 兜底通道：把模块 `shared_prefs/<name>.xml` 原文读回来（[XposedInterface.openRemoteFile]）。 */
+    private var remotePreferencesText: (() -> String?)? = null
+
     fun bindRemotePreferences(preferences: android.content.SharedPreferences?) {
         remotePreferences = preferences
     }
