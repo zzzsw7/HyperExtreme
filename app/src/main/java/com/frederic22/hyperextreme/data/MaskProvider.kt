@@ -34,12 +34,23 @@ class MaskProvider : ContentProvider() {
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         val appContext = requireNotNull(context)
+        // 「LOGO 调整」（2026-12-02）：`content://…/logo/settings` 或 `logo/updater`。
+        // `com.android.settings` / `com.android.updater` 里的 hook 读不到模块私有目录，
+        // 与空间壁纸 / 光栅同一条路 —— 只能走 provider 拿 fd。
+        // ⚠️ provider 是导出的，`which` 必须严格白名单（只有两个固定值）。
+        if (uri.pathSegments.firstOrNull() == LOGO_SEGMENT) {
+            val name = uri.pathSegments.getOrNull(1).orEmpty()
+            // 白名单：四个固定值（页面 × 模式），不接受其它任何拼法。
+            if (name !in LOGO_NAMES) throw FileNotFoundException("非法的 LOGO 路径: $uri")
+            val f = java.io.File(LogoStore.dir(appContext), "$name.png")
+            if (!f.isFile) throw FileNotFoundException("LOGO 不存在: $uri")
+            return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+        }
         // 「空间壁纸」的层图：`content://…/spatial/<16位哈希>/layer3.webp`。
         // SystemUI 侧的 GL 渲染器读不到模块私有目录，只能走 provider 流式拿。
         // ⚠️ provider 是导出的，路径必须严格白名单（哈希 16 位 hex + 8 个固定文件名），
         //    否则能被拼成 `../../shared_prefs/…` 之类读走别的文件。
-        if (uri.pathSegments.firstOrNull() == SPATIAL_SEGMENT) {
-            val key = uri.pathSegments.getOrNull(1).orEmpty()
+        if (uri.pathSegments.firstOrNull() == SPATIAL_SEGMENT) {            val key = uri.pathSegments.getOrNull(1).orEmpty()
             val name = uri.pathSegments.getOrNull(2).orEmpty()
             if (!key.matches(SPATIAL_KEY_RE) || !name.matches(SPATIAL_LAYER_RE)) {
                 throw FileNotFoundException("非法的空间壁纸路径: $uri")
@@ -61,6 +72,39 @@ class MaskProvider : ContentProvider() {
             if (what == "meta") {
                 val f = java.io.File(dir, "meta.json")
                 if (!f.isFile) throw FileNotFoundException("meta 不存在: $uri")
+                return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+            }
+            // 视频模式的两种二进制（2026-11-28）：
+            //   `raster/<组id>/video` —— 视频本体（喂主解码器）
+            //   `raster/<组id>/alpha` —— 灰度 alpha（喂第二路解码器）
+            // 文件名从 meta 的 `video` 字段推导（不信任路径里的名字），再过 [RASTER_VIDEO_RE]。
+            // 渲染器在 SystemUI 进程里只拿得到 fd，所以这里是 `ParcelFileDescriptor.open`
+            // 而不是读字节 —— MediaExtractor 需要可 seek 的 fd。
+            if (what == "video" || what == "alpha" || what == "kf" || what == "kfidx" || what == "alphaidx") {
+                val o = runCatching { org.json.JSONObject(java.io.File(dir, "meta.json").readText()) }
+                    .getOrNull() ?: throw FileNotFoundException("meta 读不出来: $uri")
+                val v = o.optString("video")
+                if (v.isEmpty() || !v.matches(RASTER_VIDEO_RE)) {
+                    throw FileNotFoundException("没有视频: $uri")
+                }
+                val f = when (what) {
+                    "alpha" -> java.io.File(dir, v.substringBeforeLast('.') + ALPHA_SUFFIX)
+                    // 全关键帧版本（2026-11-29）：**直出全 I 帧后没有 `.kf.mp4` 副本**，
+                    // 主视频本身就是播放源（口径同 `RasterGroup.keyframeFileOf` / `kfOrMain`）。
+                    // 旧数据仍优先副本。⚠️ 这里不能对直出文件回 404 —— 渲染器只有拿到 `kf` 的 fd
+                    // 才会去请求 `kfidx`（见 `RasterRenderer.startVideo`），回 404 会连带丢掉索引直读。
+                    "kf" -> kfOrMain(dir, v)
+                    // 全关键帧的**样本索引**：渲染器靠它跳过 MediaExtractor 直读样本
+                    "kfidx" -> java.io.File(dir, v.substringBeforeLast('.') + KF_IDX_SUFFIX)
+                    "alphaidx" -> java.io.File(dir, v.substringBeforeLast('.') + ALPHA_IDX_SUFFIX)
+                    else -> java.io.File(dir, v)
+                }
+                if (!f.isFile) throw FileNotFoundException("文件不存在: $uri")
+                // 索引只服务 **v2**（带 csd-0/csd-1）：v1 没有参数集，直读会让解码器一帧都不吐（全黑）。
+                // 这里回 404，渲染器就会自动回落到 `VideoFrameSource`（seek 路径，慢但不黑）。
+                if ((what == "kfidx" || what == "alphaidx") && !isIndexV2(f)) {
+                    throw FileNotFoundException("索引不是 v2（缺 csd），请重新应用以生成播放版本: $uri")
+                }
                 return ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
             }
             // `subject/<序号>` = 该图的**主体抠像**（`<图名>.subject.png`）。
@@ -656,7 +700,13 @@ class MaskProvider : ContentProvider() {
 
         /** 空间壁纸层图：`content://<authority>/spatial/<16位哈希>/layerN.webp`。 */
         const val SPATIAL_SEGMENT = "spatial"
+        /** 「LOGO 调整」（2026-12-02）：`logo/<settings|updater>_<light|dark>`。 */
+        const val LOGO_SEGMENT = "logo"
 
+        /** `logo/` 下允许的四个文件名（页面 × 模式），别的拼法一律 404。 */
+        private val LOGO_NAMES = setOf(
+            "settings_light", "settings_dark", "updater_light", "updater_dark",
+        )
         /** 「光栅壁纸」：`raster/<组id>/meta`、`raster/<组id>/<序号>`、`raster/<组id>/subject/<序号>`。 */
         const val RASTER_SEGMENT = "raster"
 
@@ -682,6 +732,32 @@ class MaskProvider : ContentProvider() {
          */
         private val RASTER_FILE_RE =
             Regex("^img_[0-9]+_([0-9a-f]{16}|[0-9a-f]{32})\\.[a-z0-9]{2,5}$")
+
+        /**
+         * 视频产物的文件名白名单（2026-11-28）。
+         *
+         * 光栅视频模式要读三种文件（`RasterStore` 生成）：
+         * ```
+         * vid_<ts>.mp4          视频本体
+         * vid_<ts>.alpha.mp4    灰度 alpha（渲染时解 Y 当主体遮罩）
+         * vid_<ts>.depth.mp4    景深原始数据（渲染不用，留着回溯；一起放行省得以后再改）
+         * ```
+         * `cover.jpg` 只有 App 侧用，渲染器不读，不放行。
+         *
+         * ⚠️ 不能合并进 [RASTER_FILE_RE]：那个只认 `img_` 前缀 + 16/32 hex 指纹，
+         * 视频名是 `vid_<13 位时间戳>`，格式完全不同（2026-11-28 真机「视频读不出来」的坑）。
+         */
+        /** 索引头前 8 字节：`HXKI` + version(Int) ≥ 2 才算可用。 */
+        private fun isIndexV2(f: java.io.File): Boolean = runCatching {
+            if (f.length() < 8) return false
+            java.io.DataInputStream(java.io.BufferedInputStream(f.inputStream())).use { ins ->
+                val magic = ByteArray(4).also { ins.readFully(it) }
+                magic.decodeToString() == "HXKI" && ins.readInt() >= 2
+            }
+        }.getOrDefault(false)
+
+        private val RASTER_VIDEO_RE =
+            Regex("^vid_[0-9]{6,20}(\\.(alpha|depth))?\\.(mp4|jpg)$")
 
         /**
          * Alive 的文件名白名单（**不能复用 [RASTER_FILE_RE]** —— 那个只认 `img_` 前缀，

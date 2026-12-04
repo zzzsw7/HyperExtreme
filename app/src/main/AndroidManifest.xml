@@ -104,6 +104,7 @@
             android:name=".ui.MaskDetailActivity"
             android:exported="false"
             android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustNothing"
             android:configChanges="mcc|mnc|locale|layoutDirection|fontScale|keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|density|colorMode" />
 
         <!--
@@ -124,6 +125,16 @@
         -->
         <activity
             android:name=".ui.HomeBgCropActivity"
+            android:exported="false"
+            android:theme="@style/Theme.MaskSwap" />
+
+        <!--
+          「选择片段」视频裁剪页（2026-11-29）：骨架复用 PreviewCardScaffold（显示区域那套）。
+          - exported=false：只由光栅二级页内部拉起；
+          - 结果通过 setResult 回传 trimIn/trimOut，调用方用 StartActivityForResult 接。
+        -->
+        <activity
+            android:name=".ui.VideoTrimActivity"
             android:exported="false"
             android:theme="@style/Theme.MaskSwap" />
 

@@ -88,18 +88,40 @@ internal object ImagePick {
             parse(resultCode, intent)
     }
 
-    private fun buildIntent(ctx: Context, multiple: Boolean, maxItems: Int): Intent {
+    /**
+     * 视频单选（2026-11-28，光栅视频模式）。
+     *
+     * 和图片共用同一套「相册组件 / 文件管理组件」双通道与降级策略（[consume] 的 `Empty` 分支），
+     * 只有 MIME 从图片换成视频。
+     *
+     * ⚠️ 系统选择器**没有**时长 / 格式过滤能力（vivo 的 `setMinDuration` 是它自家相册才认的
+     * `filter_json_string` extra）⇒ 1 秒下限只能在选完之后用 `MediaMetadataRetriever` 自己判。
+     */
+    class Video : ActivityResultContract<PickVisualMediaRequest, PickResult>() {
+        override fun createIntent(context: Context, input: PickVisualMediaRequest): Intent =
+            buildIntent(context, multiple = false, maxItems = 1, mime = "video/*")
+
+        override fun parseResult(resultCode: Int, intent: Intent?): PickResult =
+            parse(resultCode, intent)
+    }
+
+    private fun buildIntent(
+        ctx: Context,
+        multiple: Boolean,
+        maxItems: Int,
+        mime: String = "image/*",
+    ): Intent {
         if (mode(ctx) == MaskPrefs.IMAGE_PICK_FILE) {
             return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
-                type = "image/*"
+                type = mime
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 if (multiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             }
         }
         // 相册组件：与 androidx `PickVisualMedia` 构造的完全一致。
         return Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-            type = "image/*"
+            type = mime
             if (multiple && maxItems > 1) {
                 putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, maxItems)
             }

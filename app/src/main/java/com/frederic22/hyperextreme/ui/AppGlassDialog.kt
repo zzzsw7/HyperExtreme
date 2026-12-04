@@ -1,6 +1,9 @@
 package com.frederic22.hyperextreme.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
 import top.yukonga.miuix.kmp.basic.CheckboxColors
 import top.yukonga.miuix.kmp.basic.CheckboxDefaults
 import top.yukonga.miuix.kmp.glass.GlassDialog
@@ -45,7 +48,11 @@ internal fun AppGlassDialog(
         backdrop = LocalPageBackdrop.current,
         title = title,
         summary = summary,
-        content = content,
+        // ⚠️ 2026-12-02：二级页的 `windowSoftInputMode` 改成了 `adjustNothing`
+        // （否则键盘弹起会把整页往上推，用户实测「整个二级页会跟着抬」）。
+        // 代价是 **Popup 不会自动避让 IME**（`GlassDialog` 底层是 Popup、不是独立 Dialog 窗口），
+        // 所以内容区自己要吃 ime padding —— 只抬内容、不抬页面。
+        content = { Box(Modifier.imePadding()) { content() } },
     )
 }
 

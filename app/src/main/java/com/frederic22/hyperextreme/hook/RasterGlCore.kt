@@ -220,6 +220,117 @@ internal object RasterGlCore {
     /** 磨砂颗粒：1200 宽屏上一格约 2 px（d3 的 256×256 图平铺后约 0.5~1 px，取 2 更稳）。 */
     const val FROST_CELL_PX_1200 = 2.0f
 
+    // ───────────────────── 视频模式（2026-11-28）─────────────────────
+    //
+    // 视频光栅**不是**图片那种「from/to 两张图 + 擦除过渡」，也不是"同一帧采样两次做视差"。
+    // 2026-11-28 用户纠正过一次，这里记下来避免再走回头路：
+    //
+    // | 层 | 画在哪 | 内容 |
+    // |---|---|---|
+    // | 背景 | 壁纸 leash 的 SurfaceControl（本文件的 [VIDEO_FRAG]） | 整帧视频，**不位移** |
+    // | 主体 | `keyguard_foreground_layer` 第 3 层的 TextureView（[VIDEO_SUBJECT_FRAG]） | 同一帧 × alpha，**压住时钟** |
+    //
+    // ⚠️ 「景深」在本项目里的定义是**主体压在时钟之上**（见《02》§3.14.5 与 `agent.md`），
+    // 不是「主体和背景分离位移」—— 后者是系统另一条链（`TYPE_FRONT_BACK_*`）。
+    // 背景层因此**不做任何位移**：位移属于视差，和景深是两回事，混在一起会互相干扰。
+    //
+    // 主体层为什么用 TextureView 而不是 AGSL：AGSL 的输入只能是 `Bitmap`，而视频帧是
+    // YUV 的 GPU 纹理（`Bitmap.wrapHardwareBuffer` 只吃 RGBA 类格式）⇒ 走 AGSL 必须
+    // 每帧 CPU 转 Bitmap（10~20ms，上限 30fps）。TextureView 拿 `SurfaceTexture` 直接进
+    // 同一个 EGL 上下文，零拷贝。
+
+    // 顶点着色器与图片链**共用** [VERT]（属性只有 aPos/aUv，没有区别）；片元着色器另起两份。
+
+    /**
+     * 视频**背景层**的片元着色器：整帧采样，不做任何位移。
+     *
+     * `samplerExternalOES` 要求扩展声明**在 precision 之前**，否则编译期直接失败。
+     * `uCrop` 是 cover 裁剪（`xy` 缩放 / `zw` 偏移）：CPU 侧裁不了（每帧一张 Bitmap 太贵），
+     * 只能在采样时做。`SurfaceTexture` 的 transform matrix 叠在它后面，负责处理
+     * 解码器的对齐 padding 与翻转。
+     */
+    const val VIDEO_FRAG = """
+#extension GL_OES_EGL_image_external : require
+precision highp float;
+varying vec2 vUv;
+uniform samplerExternalOES uFrame;
+uniform mat4 uFrameMat;
+uniform vec4 uCrop;
+uniform float uDim;
+
+vec2 mapUv(vec2 uv) {
+    vec2 c = uv * uCrop.xy + uCrop.zw;
+    return (uFrameMat * vec4(c, 0.0, 1.0)).xy;
+}
+
+void main() {
+    // ⚠️ 顶点属性 `aUv` 是**给图片链用的**：Bitmap 第 0 行在顶部 ⇒ 屏幕顶部 uv.y = 0。
+    // 而 `SurfaceTexture.getTransformMatrix` 按标准 GL 约定（0,0 = 左下）取值，
+    // 直接喂 vUv 会让画面上下颠倒 —— 这里先翻回来。
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    gl_FragColor = vec4(texture2D(uFrame, mapUv(uv)).rgb * uDim, 1.0);
+}
+"""
+
+    /**
+     * 视频**主体层**的片元着色器（TextureView 的 EGLSurface 上用）。
+     *
+     * 和背景层采样**同一个 `uFrame`**（同一个 EGL 上下文，纹理是同一份，不重新解码），
+     * 只多采一次 alpha 轨。输出必须**预乘**：TextureView 的 Surface 是
+     * premultiplied-alpha，不预乘会在边缘出一圈白边。
+     */
+    const val VIDEO_SUBJECT_FRAG = """
+#extension GL_OES_EGL_image_external : require
+precision highp float;
+varying vec2 vUv;
+uniform samplerExternalOES uFrame;
+uniform samplerExternalOES uAlpha;
+uniform mat4 uFrameMat;
+uniform mat4 uAlphaMat;
+uniform vec4 uCrop;
+uniform float uDim;
+
+vec2 mapUv(vec2 uv, mat4 m) {
+    vec2 c = uv * uCrop.xy + uCrop.zw;
+    return (m * vec4(c, 0.0, 1.0)).xy;
+}
+
+void main() {
+    vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
+    vec3 c = texture2D(uFrame, mapUv(uv, uFrameMat)).rgb;
+    // alpha 轨是灰度 h264（Y = 遮罩，U/V 恒 128）⇒ 三通道同值，取 r 即可。
+    float a = texture2D(uAlpha, mapUv(uv, uAlphaMat)).r;
+    gl_FragColor = vec4(c * a * uDim, a);
+}
+"""
+
+    /**
+     * 视频光栅的满量程角（弧度）—— **vivo 同构**（2026-11-28 用户定）。
+     *
+     * vivo 的 `RVEffectConfigure.updateRasterParams()`：
+     * ```
+     * endAngle = round(时长秒) × 17.65° + 3°      // 6 秒 → 108.9°
+     * ```
+     * 语义是「转满这么多度，视频正好放完」。**不看「最大幅度角度」选项** ——
+     * 那项从此只服务图片光栅（用户 2026-11-28 明确）。
+     *
+     * ⚠️ 顺带解决了一个性能问题：视频是 60fps / 360 帧，用 25° 满量程时帧密度是
+     * 0.069°/帧；改成 108.9° 后是 0.3°/帧，**转动时的解码需求直接降到 1/4.36**。
+     */
+    fun videoEndAngleRad(durMs: Long): Float {
+        if (durMs <= 0L) return PAN_MAX_RAD
+        val sec = Math.round(durMs / 1000f)
+        return radOf2(sec * VIDEO_DEG_PER_SEC + VIDEO_NOT_RESPONSE_DEG)
+    }
+
+    /** vivo `RVEffectConfigure` 的每秒角度。 */
+    const val VIDEO_DEG_PER_SEC = 17.65f
+
+    /** vivo `RVEffectConfigure` 的死区角（3°）。 */
+    const val VIDEO_NOT_RESPONSE_DEG = 3f
+
+    private fun radOf2(deg: Float): Float = Math.toRadians(deg.toDouble()).toFloat()
+
     /** 五档的着色参数（vivo `DrawNConfigure` 构造函数里的 const）。 */
     class StyleParams(
         val bump: Float,

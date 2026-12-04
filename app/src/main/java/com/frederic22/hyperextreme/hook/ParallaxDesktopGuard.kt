@@ -31,7 +31,7 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * ## 开关读取
  *
- * 每次事件现读 `HookRuntime.remoteBoolean(KEY_PARALLAX_COVER_DESKTOP)`（框架通道 + prefs 原文），
+ * 每次事件现读 `HookRuntime.remoteBoolean(KEY_PARALLAX_COVER_DESKTOP)`（只读框架通道），
  * 不缓存；开关默认关（读不到也按关处理）。短接日志前缀 `PARAX`（ASCII，方便过滤）。
  */
 internal object ParallaxDesktopGuard {
@@ -49,8 +49,9 @@ internal object ParallaxDesktopGuard {
     private val logged = ConcurrentHashMap<String, Boolean>()
 
     private fun enabled(): Boolean {
-        // 属性通道最可靠：miwallpaper 里 remotePreferences / openRemoteFile / provider 全不通
-        // （v1.3.15 诊断：原文 -1、remote null），系统属性是唯一不依赖 Context 的载体。
+        // 属性通道最可靠：miwallpaper 里 remotePreferences / provider 全不通
+        // （v1.3.15 诊断：remote null；当年那条 openRemoteFile 已于 2026-11-28 删除 ——
+        //  它本来就一直抛 Invalid path），系统属性是唯一不依赖 Context 的载体。
         val value = flagFromProp()
             ?: enabledFromProvider()
             ?: HookRuntime.remoteBoolean(MaskPrefs.KEY_PARALLAX_COVER_DESKTOP)
@@ -204,13 +205,9 @@ internal object ParallaxDesktopGuard {
                 }.onFailure { log("挂 d() 失败：$it") }
             } ?: log("无 d() 方法")
         }
-        // 诊断（一次性）：prefs 原文是否读得到、开关真实值 —— 用来区分「文件通道不可用」
-        // 和「开关确实关着」这两种完全不同的失效原因。
-        val text = HookRuntime.remotePrefsTextOrNull()
+        // 诊断（一次性）：开关两条通道各读到什么 —— 用来区分「通道不可用」和「开关确实关着」。
         log(
-            "prefs 诊断：原文=${text?.length ?: -1} 字符，" +
-                "含 key=${text?.contains(MaskPrefs.KEY_PARALLAX_COVER_DESKTOP)}，" +
-                "remote=${HookRuntime.remoteBoolean(MaskPrefs.KEY_PARALLAX_COVER_DESKTOP)}，" +
+            "prefs 诊断：remote=${HookRuntime.remoteBoolean(MaskPrefs.KEY_PARALLAX_COVER_DESKTOP)}，" +
                 "provider=${enabledFromProvider()}（install 时 appContext 可能未就绪）",
         )
 

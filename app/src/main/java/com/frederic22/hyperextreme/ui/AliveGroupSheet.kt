@@ -477,9 +477,10 @@ internal fun AliveGroupSheet(
             }
         },
     ) { innerPadding ->
-        // ⚠️ rc01（2026-11-25）起 `GlassBottomSheet` 的标题栏是**覆盖式**（内部固定
-        // `overlayHeader = true`）：`PaddingValues` 的 top = 实测 header 高度，内容必须自己吃
-        //（见下面 Column 的 `.padding(innerPadding)`），否则卡片流会顶到标题栏下面。
+        // ⚠️ miuix 0.9.5-rc03（2026-11-30）起 `GlassBottomSheet.progressiveBlur` 默认 **false**
+        // ⇒ 标题栏是**占位式**（`overlayHeader = false`），`PaddingValues` 恒为 0。
+        // 这里继续吃 `innerPadding`：当前是空操作，但切回 `progressiveBlur = true`（覆盖式，
+        // top = 实测 header 高度）时不用再补 —— 那时不吃就会顶到标题栏下面（rc01~rc02 的老坑）。
         val g = working
         val idle = runningTask == null && !importing && !generating && !maskBusy
         val hasSubject = g?.lockSubject != null
@@ -488,7 +489,7 @@ internal fun AliveGroupSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                // 覆盖式标题栏留出的 top（rc01 起必须吃，见上面 lambda 的说明）。
+                // 标题栏留出的 top：rc03 默认占位式 ⇒ 恒 0；开 progressiveBlur 时才非 0（见上）。
                 .padding(innerPadding)
                 .padding(bottom = NavBarBottomGap),
         ) {

@@ -19,6 +19,7 @@ import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.os.Handler
@@ -63,6 +64,15 @@ import kotlin.math.roundToInt
 internal object RasterRenderer {
 
     private const val AUTHORITY = "com.frederic22.hyperextreme.provider"
+
+    /**
+     * AGSL 主体层的 `ImageReader` 槽数（2026-11-29）。
+     *
+     * 4 个：1 个给 GL 当渲染目标、1 个刚 swap 待取、1 个正在被 View 采样、1 个余量。
+     * 每个槽是全分辨率 RGBA_8888（1200×2670 ≈ 12.8MB）⇒ 4 个约 51MB 显存/图形内存。
+     * 少了会在 `dequeueBuffer` 阻塞（GL 线程卡死），多了纯浪费。
+     */
+    private const val READER_MAX_IMAGES = 4
 
     // ───────────────────────────── 线程 / 生命周期 ─────────────────────────────
 
@@ -223,6 +233,83 @@ internal object RasterRenderer {
     private var uScreenH = 0
     private var uLightDir = 0
 
+    // ───────────────────────── 视频模式（2026-11-28）─────────────────────────
+    //
+    // 视频组走一条**独立绘制路径**：图片是「from/to 两张 + 擦除过渡」，视频是
+    // 「同一帧采样两次 + alpha 遮罩」。两者除了 EGL / 挂载 / alpha 淡出 / AOD / 共存让路
+    // 这些外围绕不开之外，中间那层没有任何可复用的东西。
+    //
+    // 开关只有一条：`meta.video` 非空。为真时 `images` 恒为空列表（视频组没有图片条目），
+    // 所以所有依赖 `images.size` 的地方都要能容忍 0 —— `posOf` / `baseOf` 已经自带守卫。
+
+    /** 本组是不是视频组。 */
+    private var videoMode = false
+
+    /** 视频帧数（= 帧表长度）。 */
+    private var videoFrames = 0
+
+    /** 主视频路（RGB）。 */
+    private var videoSrc: VideoSource? = null
+
+    /** alpha 路（灰度 h264）。没有景深 / 文件缺失时为 null。 */
+    private var alphaSrc: VideoSource? = null
+
+    private var videoProgram = 0
+    private var vAPos = 0
+    private var vAUv = 0
+    private var uVFrame = 0
+    private var uVFrameMat = 0
+    private var uVCrop = 0
+    private var uVDim = 0
+
+    /** cover 裁剪：`[scaleX, scaleY, offX, offY]`（采样时算，CPU 不裁）。 */
+    private var videoCrop = floatArrayOf(1f, 1f, 0f, 0f)
+
+    /** 启动时从 meta 读到的视频信息；[startVideo] 用完即可丢。 */
+    private var pendingVideo: VideoInfo? = null
+
+    // ── 视频主体层（TextureView，2026-11-28）──
+    //
+    // `VideoSubjectOverlay` 在主线程持有一个 TextureView 并插进 `keyguard_foreground_layer`；
+    // 它的 `SurfaceTexture` 在这里被包成**同一个 EGLContext** 下的一个 EGLSurface ⇒
+    // 主体层采样的是背景那一帧的**同一份 OES 纹理**，不重新解码、不经过 CPU。
+    private var subjectProgram = 0
+    private var sAPos = 0
+    private var sAUv = 0
+    private var uSFrame = 0
+    private var uSAlpha = 0
+    private var uSFrameMat = 0
+    private var uSAlphaMat = 0
+    private var uSCrop = 0
+    private var uSDim = 0
+
+    // ── AGSL 主体层（2026-11-29）：每帧「帧 × alpha」先画进 ImageReader，再 wrap 成 Bitmap ──
+    /** `RGBA_8888` 的离屏 reader，同时充当 GL 的渲染目标（window surface）。 */
+    private var subjReader: android.media.ImageReader? = null
+    private var subjReaderEgl: EGLSurface? = null
+    private var subjReaderW = 0
+    private var subjReaderH = 0
+
+    /**
+     * 上一帧的 `Image`，**延迟一帧才 close**。
+     *
+     * `wrapHardwareBuffer` 出来的 Bitmap 是否替我们持有 buffer 引用，各版本行为不完全一致；
+     * 这里再兜一层：buffer 至少活到下一帧，RenderThread 一定采样完了。
+     */
+    private var subjPendingImage: android.media.Image? = null
+    private var subjReaderFrames = 0
+    private var subjReaderDrops = 0
+
+    /** 诊断计数：每 120 次视频绘制打一条 [VideoFrameSource.stats]。 */
+    private var videoDrawCount = 0
+
+    private class VideoInfo(
+        val video: String,
+        val hasAlpha: Boolean,
+        /** 视频时长（ms）—— 满量程角按它算（[RasterGlCore.videoEndAngleRad]）。 */
+        val durationMs: Long,
+    )
+
     /** 组内图片文件名（顺序 = 浮页格子顺序，第 0 张就是基点图）。 */
     private var images: List<String> = emptyList()
 
@@ -248,6 +335,18 @@ internal object RasterRenderer {
 
     private var sensorManager: SensorManager? = null
     private var sensorListener: SensorEventListener? = null
+
+    /**
+     * 前台闸门是否已经把驱动摘掉（2026-12-01）。
+     *
+     * 为 true 时 `sensorListener == null` 且不排帧；**层一律保留**。
+     * 光栅靠「静止不积分」防漂，冻结期间不积分 ⇒ 恢复后还停在原来那一擦上，
+     * 与它自己的「停顿时就近归位」规则天然一致。
+     */
+    private var fgPaused = false
+
+    /** 闸门订阅是否已装（幂等）。 */
+    private var gateHooked = false
 
     /** 上一帧陀螺时间戳（ns）；0 = 还没收到过（或刚重置过）。 */
     private var lastGyroAt = 0L
@@ -488,8 +587,17 @@ internal object RasterRenderer {
         screenH = dm.heightPixels
 
         images = readItems(ctx, key)
-        check(images.isNotEmpty()) { "组内没有图片（key=$key）" }
-        HookRuntime.log("RASTER 内容：$key 共 ${images.size} 张")
+        // 视频组没有图片条目（`items` 为空是正常的）⇒ 这里不能按"必须有图"判。
+        pendingVideo = readVideoInfo(ctx, key)
+        videoMode = pendingVideo != null
+        check(videoMode || images.isNotEmpty()) { "组内没有内容（key=$key）" }
+        HookRuntime.log(
+            if (videoMode) {
+                "RASTER 内容：$key 视频（${pendingVideo?.video}，alpha=${pendingVideo?.hasAlpha}）"
+            } else {
+                "RASTER 内容：$key 共 ${images.size} 张"
+            },
+        )
 
         // 一、EGL
         display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -536,6 +644,19 @@ internal object RasterRenderer {
         }
 
         // 三、着色器
+        // 视频模式编视频那一套（`samplerExternalOES` 与 `sampler2D` 不能共用一份 shader），
+        // 图片模式照旧。两套的 program / uniform 位置各自独立，绘制时按 [videoMode] 分流。
+        if (videoMode) {
+            videoProgram = buildProgram(RasterGlCore.VERT, RasterGlCore.VIDEO_FRAG)
+            check(videoProgram != 0) { "视频 shader 编译失败" }
+            vAPos = GLES20.glGetAttribLocation(videoProgram, "aPos")
+            vAUv = GLES20.glGetAttribLocation(videoProgram, "aUv")
+            uVFrame = GLES20.glGetUniformLocation(videoProgram, "uFrame")
+            uVFrameMat = GLES20.glGetUniformLocation(videoProgram, "uFrameMat")
+            uVCrop = GLES20.glGetUniformLocation(videoProgram, "uCrop")
+            uVDim = GLES20.glGetUniformLocation(videoProgram, "uDim")
+            startVideo(ctx, key)
+        } else {
         program = buildProgram(RasterGlCore.VERT, RasterGlCore.FRAG)
         check(program != 0) { "shader 编译失败" }
         aPos = GLES20.glGetAttribLocation(program, "aPos")
@@ -561,6 +682,7 @@ internal object RasterRenderer {
         uScreenW = GLES20.glGetUniformLocation(program, "uScreenW")
         uScreenH = GLES20.glGetUniformLocation(program, "uScreenH")
         uLightDir = GLES20.glGetUniformLocation(program, "uLightDir")
+        }
 
         // 位置 + UV（Bitmap 第 0 行在顶部，GL 的 (0,0) 在左下 ⇒ v 要反过来）
         val verts = floatArrayOf(
@@ -601,10 +723,27 @@ internal object RasterRenderer {
         eglErrLogged = false
         // 「光栅壁纸锁屏景深」开关：**整条生命周期只读这一次**（语义同生效范围 ——
         // 生效中改开关不动当前渲染，下一次「应用」才随属性一起下发）。
-        runningLockDepth = HookRuntime.systemProperty(
+        //
+        // ⚠️ **视频组在这里恒 false**（2026-11-28 第二次修）：`RasterOverlay`（图片的 AGSL
+        // 主体层）数据源是"每张图一张静态抠像 PNG"，视频组没有 `items`；它 active 只会
+        // 插一个永远透明的 View、顺手把系统主体摘掉。视频的主体层见 `VideoSubjectOverlay`。
+        val lockDepthOn = HookRuntime.systemProperty(
             com.frederic22.hyperextreme.data.RasterFlag.PROP_LOCKDEPTH,
         ).trim() == "1"
-        HookRuntime.log("RASTER 锁屏景深=${if (runningLockDepth) 1 else 0}")
+        runningLockDepth = !videoMode && lockDepthOn
+        // 视频组：只要「锁屏景深」开着、且有 alpha 轨，就上主体层（没有 alpha 就是整帧，主体 = 背景）。
+        // 2026-11-29 起载体是 AGSL（`VideoSubjectOverlay.USE_AGS`），
+        // 想退回 TextureView 只改那一个常量即可。
+        VideoSubjectOverlay.setEnabled(videoMode && lockDepthOn && alphaSrc != null)
+        HookRuntime.log(
+            "RASTER 锁屏景深=${if (runningLockDepth) 1 else 0}" +
+                if (videoMode) {
+                    "（视频组，主体层=${if (VideoSubjectOverlay.active()) "开" else "关"}，" +
+                        "载体=AGSL）"
+                } else {
+                    ""
+                },
+        )
 
         // 「最大幅度角度」：同样**只读一次**（生效中改只写 prefs，下一次「应用」才下发）。
         val panDeg = HookRuntime.systemProperty(
@@ -613,8 +752,24 @@ internal object RasterRenderer {
             MaskPrefs.RASTER_ANGLE_MIN,
             MaskPrefs.RASTER_ANGLE_MAX,
         ) ?: MaskPrefs.RASTER_ANGLE_DEFAULT
-        panMaxRad = RasterGlCore.radOf(panDeg)
-        HookRuntime.log("RASTER 最大幅度角度=${panDeg}°（满量程 ${"%.4f".format(panMaxRad)} rad）")
+        // 视频组：满量程**不看这个选项**，走 vivo 同构（秒数 × 17.65° + 3°）。
+        // 图片组：照旧用属性值。「最大幅度角度」从此只服务图片（用户 2026-11-28 定）。
+        panMaxRad = if (videoMode) {
+            val dur = pendingVideo?.durationMs ?: 0L
+            val rad = RasterGlCore.videoEndAngleRad(dur)
+            HookRuntime.log(
+                "RASTER 视频满量程=${"%.2f".format(Math.toDegrees(rad.toDouble()))}°" +
+                    "（时长 ${dur}ms，vivo 同构；忽略最大幅度角度 ${panDeg}°）",
+            )
+            rad
+        } else {
+            RasterGlCore.radOf(panDeg)
+        }
+        if (!videoMode) {
+            HookRuntime.log(
+                "RASTER 最大幅度角度=${panDeg}°（满量程 ${"%.4f".format(panMaxRad)} rad）",
+            )
+        }
 
         // 「左右镜像展示」（2026-11-13）：属性没写按**开**（= 加这个选项之前的行为）。
         // 不足 3 张时 baseOf 自己会回落成 0（中点没有意义）。
@@ -660,7 +815,16 @@ internal object RasterRenderer {
         // 五、挂到壁纸 leash
         attachToLeashWithRetry(scope)
 
-        startSensor(ctx)
+        hookForegroundGate()
+        fgPaused = false
+        if (ForegroundGate.drivesScope(scope)) {
+            startSensor(ctx)
+        } else {
+            fgPaused = true
+            HookRuntime.log(
+                "RASTER 启动即暂停（前台=${ForegroundGate.zone}，scope=$scope）—— 层挂好但不驱动",
+            )
+        }
         watchScreen(ctx)
         RasterFlag.pushRendering(true)
         HookRuntime.log(
@@ -765,7 +929,7 @@ internal object RasterRenderer {
         if (scope == MaskPrefs.SPATIAL_SCOPE_LOCK && showingDesktop) {
             HookRuntime.log("RASTER 仅锁屏档：当前在桌面 → 锁屏份 + 前景主体一起隐（回锁屏再抬）")
             forceSetAlpha(lockScs, 0f)
-            RasterOverlay.fadeOutOnUnlock()
+            subjectFadeOutOnUnlock()
             lockHiddenForDesktop = true
         }
         if (kept.size != mounts.size && kept.isNotEmpty()) {
@@ -831,6 +995,7 @@ internal object RasterRenderer {
         runningScope = -1
         // 渲染器重建 ⇒ AOD 状态一起归零（否则下次启动会带着上一轮的 true，主体永不复位）。
         aodActive = false
+        fgPaused = false
         runCatching { sensorListener?.let { sensorManager?.unregisterListener(it) } }
         runCatching { screenReceiver?.let { appCtx?.unregisterReceiver(it) } }
         sensorListener = null
@@ -865,6 +1030,28 @@ internal object RasterRenderer {
             if (program != 0) GLES20.glDeleteProgram(program)
         }
         program = 0
+        // 视频：两路解码器 / SurfaceTexture（纹理删除同样要求上下文 current）+ 视频 program。
+        runCatching {
+            videoSrc?.release()
+            alphaSrc?.release()
+            if (videoProgram != 0) GLES20.glDeleteProgram(videoProgram)
+            if (subjectProgram != 0) GLES20.glDeleteProgram(subjectProgram)
+        }
+        videoSrc = null
+        alphaSrc = null
+        videoProgram = 0
+        subjectProgram = 0
+        videoFrames = 0
+        videoMode = false
+        pendingVideo = null
+        // 主体层的 View 由 `VideoSubjectOverlay` 自己移除（它持着主线程的引用）。
+        VideoSubjectOverlay.onReaderReady = null
+        VideoSubjectOverlay.onReaderLost = null
+        VideoSubjectOverlay.setEnabled(false)
+        runCatching { VideoSubjectOverlay.onDisabled() }
+        // 主体层的 reader / EGLSurface：必须在 `eglTerminate` 之前主动拆（此时上下文还有效）。
+        // 不能只靠 `onDisabled → onReaderLost` 那条回调 —— handler 这时可能已经 quit。
+        runCatching { detachSubjectReader() }
         runCatching {
             display?.let { d ->
                 EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
@@ -910,7 +1097,7 @@ internal object RasterRenderer {
         RasterFlag.pushRendering(false)
         // 景深层（前景主体 View）是渲染器的**伴生状态** ⇒ 停渲染器必须一起收口，
         // 否则「取消应用」后主体会一直留在锁屏上（与空间壁纸同一条教训）。
-        runCatching { RasterOverlay.onDisabled() }
+        runCatching { subjectDisabled() }
         runningLockDepth = false
         settleOnIdle = true
         if (had) HookRuntime.log("RASTER 渲染器已停止（$reason）")
@@ -1294,9 +1481,67 @@ internal object RasterRenderer {
         runCatching { sensorListener?.let { sensorManager?.unregisterListener(it) } }
         sensorListener = null
         sensorManager = null
-        startSensor(ctx)
         lastGyroAt = 0L
         gyroRate = 0f
+        // 前台闸门暂停中：灭亮屏 / AOD 退出这两脚不能把传感器又注册回来。
+        if (fgPaused) {
+            HookRuntime.log("RASTER 重注册跳过（前台闸门暂停中）")
+            return
+        }
+        startSensor(ctx)
+    }
+
+    // ───────────────────────── 前台闸门（2026-12-01） ─────────────────────────
+
+    /** 订阅 [ForegroundGate]（幂等）。 */
+    private fun hookForegroundGate() {
+        if (gateHooked) return
+        gateHooked = true
+        ForegroundGate.addListener { zone -> runCatching { onForegroundZone(zone) } }
+    }
+
+    private fun onForegroundZone(zone: Int) {
+        val scope = runningScope
+        if (scope < 0) return
+        if (ForegroundGate.drivesScope(scope)) {
+            resumeDrive("前台=$zone")
+        } else {
+            pauseDrive("前台=$zone")
+        }
+    }
+
+    /** 停驱动：只摘传感器，层与当前那一擦的进度全部保留。 */
+    private fun pauseDrive(why: String) {
+        val h = handler ?: return
+        h.post {
+            if (runningKey == null || fgPaused) return@post
+            fgPaused = true
+            cancelSnap()
+            cancelHome()
+            lastGyroAt = 0L
+            gyroRate = 0f
+            if (sensorListener == null) return@post
+            runCatching { sensorListener?.let { sensorManager?.unregisterListener(it) } }
+            sensorListener = null
+            HookRuntime.log("RASTER 暂停驱动（$why，scope=$runningScope）—— 层保留，传感器已摘")
+        }
+    }
+
+    /** 恢复驱动：重新注册并补一帧（`lastGyroAt = 0` ⇒ 首帧按默认 dt，不会拿巨大 dt 积分）。 */
+    private fun resumeDrive(why: String) {
+        val h = handler ?: return
+        h.post {
+            if (runningKey == null || !fgPaused) return@post
+            if (!ForegroundGate.screenOn()) {
+                HookRuntime.log("RASTER 恢复驱动跳过（灭屏，交给亮屏广播）")
+                return@post
+            }
+            val ctx = appCtx ?: HookRuntime.appContext() ?: return@post
+            fgPaused = false
+            if (sensorListener == null) startSensor(ctx)
+            forceDraw()
+            HookRuntime.log("RASTER 恢复驱动（$why，scope=$runningScope）")
+        }
     }
 
     /**
@@ -1349,7 +1594,7 @@ internal object RasterRenderer {
             // ⇒ 那 817ms 里 AOD 露的是系统原壁纸。这里旁路锁存直接抬，窗口归零。
             raiseLockedNow("进入 AOD")
             // 景深主体同步淡出（它在窗口里，AOD 时不该留在屏上）。
-            runCatching { RasterOverlay.onEnterAod() }
+            runCatching { subjectEnterAod() }
             if (black >= 0.99f) {
                 fullAod = false
                 resetRun?.let { handler?.removeCallbacks(it) }
@@ -1454,7 +1699,7 @@ internal object RasterRenderer {
                     "transFrozen=$transitionFrozen",
             )
             // 景深主体淡回 1（幂等兜底，与空间壁纸同一处）。
-            runCatching { RasterOverlay.onExitAod() }
+            runCatching { subjectExitAod() }
             lastGyroAt = 0L
             gyroRate = 0f
             // 灭屏时系统会停掉这个非 wake-up 传感器，不重注册就一直静止（空间壁纸 2026-10-29 实证）。
@@ -1535,7 +1780,7 @@ internal object RasterRenderer {
             }
             // **景深主体同步退场**（2026-11-04）：它是窗口内的 View，系统那 200ms 的
             // self-blur ramp 照样糊到它 ⇒ 任何时候都要退（必须在 sharedLeash 之前）。
-            runCatching { RasterOverlay.fadeOutOnUnlock() }
+            runCatching { subjectFadeOutOnUnlock() }
             // **仅锁屏档**（没有任何桌面份）：镜像没有意义 —— 没有第二份可画。
             // 系统那套淡出只作用于 miwallpaper 自己的 Surface，我们是 leash 的兄弟 ⇒
             // 会一直不透明到 leash 消失 = 硬切（用户 2026-11-26 报「进桌面没有过渡、
@@ -1628,7 +1873,7 @@ internal object RasterRenderer {
             pendingRaise = false
             // 强制通道：现场证明 `applyAlphaTo` 会因 `currentAlpha` 脱节而早退（SC 停在 0）。
             forceSetAlpha(lockScs, 1f)
-            RasterOverlay.resetAlpha()
+            subjectResetAlpha()
             // ⚠️ **灭屏态不能消耗标记**（2026-11-26 真机）：那时 `forceDraw` 会阻塞，只能抬 alpha；
             // 若这里就清标记，亮屏进锁屏时 `currentAlpha` 已是 1 ⇒ 正常路径不补帧
             // ⇒「alpha 1 + 空 buffer」⇒ 只看得见前景主体。
@@ -1685,7 +1930,7 @@ internal object RasterRenderer {
         showingDesktop = if (lockedNow != null) !lockedNow else false
         // **景深主体复位**（2026-11-04）：必须无条件调 —— GL 那份 alpha 可能本来就是 1，
         // 而主体已被上一次解锁淡到 0（那样回锁屏就永远没有前景主体）。
-        runCatching { RasterOverlay.resetAlpha() }
+        runCatching { subjectResetAlpha() }
         // 仅桌面档：回锁屏要把挂在共用 leash 上的桌面份隐掉。
         setDeskOnlyAlpha(if (showingDesktop) 1f else 0f)
         val scs = lockScs
@@ -2058,7 +2303,10 @@ internal object RasterRenderer {
                 return
             }
         }
-        val f = fValue()
+        // 死区判据：图片看"图号"，视频看"帧下标"。
+        // 视频的 `pan` 是连续的，用帧下标当天平才不会每 0.0001 rad 就重绘一次
+        // （重绘 = 每个挂载一次 swapBuffers，代价远高于一次比较）。
+        val f = if (videoMode) videoFrameIdx().toFloat() else fValue()
         if (!force && !dirty &&
             abs(f - lastDrawnF) < RasterGlCore.DRAW_EPS &&
             abs(dim - lastDrawnDim) < 1e-4f
@@ -2085,13 +2333,32 @@ internal object RasterRenderer {
     /** 画当前组（共用 leash / 单档只有 1 份；全局非共用时也只有 1 份可见）。 */
     private fun drawAllFrames(): Boolean {
         // **解锁镜像**（2026-11-15，照 Alive）：所有挂载目标都画，同一套参数。
-        if (mirrorToDesk) return drawEveryMount()
+        if (mirrorToDesk) {
+            val ok = drawEveryMount()
+            drawSubjectOnce()
+            return ok
+        }
         val wantLocked = activeMountIsLocked()
         val group = mounts.filter { it.locked == wantLocked }.ifEmpty { mounts }
         if (group.isEmpty()) return false
         var ok = true
         for (m in group) if (!drawMount(m)) ok = false
+        drawSubjectOnce()
         return ok
+    }
+
+    /**
+     * 视频主体层每帧只画**一次**（不像背景那样"每份挂载各画一遍"）。
+     *
+     * 它只有一块 SurfaceTexture、只显示在锁屏前景层上；纹理是背景刚解码好的那一份，
+     * 所以这里零解码。失败不阻断背景（主体层没了最多是不压时钟）。
+     */
+    private fun drawSubjectOnce() {
+        if (!videoMode) return
+        runCatching { drawSubjectToReader() }.onFailure {
+            HookRuntime.log("RASTER 视频景深 主体绘制异常：${it.javaClass.simpleName}: ${it.message}")
+        }
+        restoreMainContext()
     }
 
     /**
@@ -2106,6 +2373,7 @@ internal object RasterRenderer {
     private fun drawEveryMount(): Boolean {
         var ok = true
         for (m in mounts) if (!drawMount(m)) ok = false
+        drawSubjectOnce()
         return ok
     }
 
@@ -2142,7 +2410,7 @@ internal object RasterRenderer {
             "RASTER 切换补帧：画${if (locked) "锁屏" else "桌面"}份 耗时 ${cost}ms" +
                 "（锁屏帧 $swapLockFrames / 桌面帧 $swapDeskFrames / 失败 $swapErrors）",
         )
-        lastDrawnF = fValue()
+        lastDrawnF = if (videoMode) videoFrameIdx().toFloat() else fValue()
         lastDrawnDim = dim
         dirty = false
     }
@@ -2186,7 +2454,397 @@ internal object RasterRenderer {
         return true
     }
 
+    // ───────────────────────────── 视频模式（2026-11-28）─────────────────────────────
+
+    /**
+     * 视频进度 0..1。
+     *
+     * `t = |pan| / panMaxRad` ⇒ **满量程角正好是最后一帧**（用户 2026-11-28：
+     * *到达最大幅度角度时一定要放完*）。`panMaxRad` 是可调属性（15~60°），所以这里
+     * 必须用运行时值 —— 写死 25° 会让"最大幅度角度"这个选项在视频上失效。
+     */
+    private fun videoT(): Float = (abs(pan) / panMaxRad).coerceIn(0f, 1f)
+
+    private fun videoFrameIdx(): Int {
+        val n = videoFrames
+        if (n <= 1) return 0
+        return (videoT() * (n - 1)).roundToInt().coerceIn(0, n - 1)
+    }
+
+    /**
+     * 视频模式初始化：开两路解码器 + 算 cover。
+     *
+     * ⚠️ 必须在 `eglMakeCurrent` 之后调用 —— [VideoFrameSource] 要建 GL 纹理。
+     */
+    private fun startVideo(ctx: Context, key: String) {
+        val info = pendingVideo ?: error("视频信息丢失（key=$key）")
+        val base = "content://$AUTHORITY/raster/$key"
+        // **优先全关键帧版本**（2026-11-29）：倒放是逐帧后退，`MediaCodec` 不支持反向解码，
+        // 只能 seek 到前一个同步帧再顺序解到目标 —— GOP=30 时平均要解 15 帧（实测 5ms/帧
+        // ⇒ 75ms），而 60fps 的预算只有 16.7ms。`.kf.mp4` 每帧都是关键帧，seek 落在目标帧本身，
+        // 每步 1~2 帧 ≈ 10ms，正放倒放才一个手感。没转码时（404）自动回落到原视频。
+        val kfPfd = runCatching {
+            ctx.contentResolver.openFileDescriptor(Uri.parse("$base/kf"), "r")
+        }.getOrNull()
+        val vpfd = kfPfd
+            ?: ctx.contentResolver.openFileDescriptor(Uri.parse("$base/video"), "r")
+            ?: error("视频打不开（${info.video}）")
+        // 索引文件也在 ⇒ 走**索引直读**（没有 MediaExtractor、没有 seek）：
+        // 全 I 帧任意一帧都能独立解码，倒放就是"按递减帧号读 + 喂"，单步 6~8ms。
+        // 索引版本由 **provider** 把关：v1（缺 csd，直读会全黑）直接 404 ⇒ 这里拿不到 ⇒ 回落 seek 路径。
+        // 放在 provider 是因为它在 App 进程、手里就是 File，读 8 字节判版本最省事。
+        val kfIdxPfd = if (kfPfd != null) {
+            runCatching {
+                ctx.contentResolver.openFileDescriptor(Uri.parse("$base/kfidx"), "r")
+            }.getOrNull()
+        } else {
+            null
+        }
+        HookRuntime.log(
+            "RASTER 视频源=" + when {
+                kfIdxPfd != null -> "全关键帧（索引直读）"
+                kfPfd != null -> "全关键帧（kf，无索引）"
+                else -> "原片（未优化，倒放会掉帧）"
+            },
+        )
+        val src: VideoSource = if (kfPfd != null && kfIdxPfd != null) {
+            IndexedVideoSource(kfPfd, kfIdxPfd, "RASTER 视频")
+        } else {
+            VideoFrameSource(vpfd, "RASTER 视频")
+        }
+        videoSrc = src
+        videoFrames = src.frameCount
+
+        alphaSrc = if (info.hasAlpha) {
+            runCatching {
+                val apfd = ctx.contentResolver.openFileDescriptor(Uri.parse("$base/alpha"), "r")
+                    ?: return@runCatching null
+                // alpha 也走索引直读（前提是它被「优化播放」重转成了全 I 帧并写了索引）——
+                // 否则倒放时 alpha 那条仍要 seek 18ms，会把主视频省下的全吃掉。
+                val aidx = runCatching {
+                    ctx.contentResolver.openFileDescriptor(Uri.parse("$base/alphaidx"), "r")
+                }.getOrNull()
+                if (aidx != null) {
+                    IndexedVideoSource(apfd, aidx, "RASTER alpha")
+                } else {
+                    VideoFrameSource(apfd, "RASTER alpha")
+                }
+            }.onFailure {
+                HookRuntime.log("RASTER alpha 路打开失败：${it.javaClass.simpleName}: ${it.message}")
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        // cover：源比例 vs 屏幕比例 → 铺满、居中裁。
+        // 图片是 CPU 侧裁到屏幕尺寸（1:1 采样，不糊）；视频每帧裁不起，只能在采样时做。
+        val sa = src.width.toFloat() / src.height
+        val da = screenW.toFloat() / screenH
+        videoCrop = if (sa > da) {
+            val sx = da / sa
+            floatArrayOf(sx, 1f, (1f - sx) / 2f, 0f)
+        } else {
+            val sy = sa / da
+            floatArrayOf(1f, sy, 0f, (1f - sy) / 2f)
+        }
+        HookRuntime.log(
+            "RASTER 视频就绪：${src.width}×${src.height} ${src.frameCount} 帧，" +
+                "alpha=${alphaSrc?.frameCount ?: 0} 帧，" +
+                "cover=(${"%.3f".format(videoCrop[0])}, ${"%.3f".format(videoCrop[1])})",
+        )
+
+        // 主体层的回调：主线程 → GL 线程。
+        // 每次 View 重建都会重新走一遍（解锁 / SystemUI 重启），所以这里要能反复调用。
+        VideoSubjectOverlay.onReaderReady = { w, h ->
+            handler?.post { runCatching { attachSubjectReader(w, h) } }
+        }
+        VideoSubjectOverlay.onReaderLost = {
+            handler?.post { runCatching { detachSubjectReader() } }
+        }
+    }
+
+    private fun restoreMainContext() {
+        val d = display ?: return
+        val c = context ?: return
+        val want = activeMountIsLocked()
+        val m = mounts.firstOrNull { it.locked == want } ?: mounts.firstOrNull() ?: return
+        val es = m.eglSurface ?: return
+        runCatching { EGL14.eglMakeCurrent(d, es, es, c) }
+    }
+
+    // ─────────────────── AGSL 主体层（2026-11-29）───────────────────
+    //
+    // 为什么多这一跳：AGSL 的 `uniform shader` 只吃 `Shader`，而 `BitmapShader` 的源必须是
+    // `Bitmap`；解码器的 OES 纹理进不去。所以每帧先用**同一个 GL 上下文**把「帧 × alpha」
+    // 画进一个 `RGBA_8888` 的 `ImageReader`，再 `wrapHardwareBuffer` 拿 hardware Bitmap。
+    // 全程 GPU（不是 CPU 转 YUV），代价是一次全屏 blit + 一次 View 重绘。
+
+    /**
+     * 建 `ImageReader` 和它的 EGLSurface（**GL 线程**，由 `SubjectView.onSizeChanged` 触发）。
+     *
+     * 复用渲染器现有的 `eglConfig` —— 背景层本来就是往 `SurfaceControl` 的 window surface 上画，
+     * 这个 config 一定 window-capable。
+     */
+    private fun attachSubjectReader(w: Int, h: Int) {
+        detachSubjectReader()
+        val d = display ?: return
+        val c = context ?: return
+        val cfg = eglConfig ?: return
+        if (w <= 0 || h <= 0) return
+        val r = runCatching {
+            android.media.ImageReader.newInstance(
+                w, h, android.graphics.PixelFormat.RGBA_8888, READER_MAX_IMAGES,
+                android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or
+                    android.hardware.HardwareBuffer.USAGE_GPU_COLOR_OUTPUT,
+            )
+        }.onFailure {
+            HookRuntime.log("RASTER 视频景深 ImageReader 创建失败：${it.javaClass.simpleName}: ${it.message}")
+        }.getOrNull() ?: return
+        val es = runCatching {
+            EGL14.eglCreateWindowSurface(d, cfg, r.surface, intArrayOf(EGL14.EGL_NONE), 0)
+        }.getOrNull()
+        if (es == null || es == EGL14.EGL_NO_SURFACE) {
+            HookRuntime.log("RASTER 视频景深 reader EGLSurface 创建失败（${w}×$h）")
+            runCatching { r.close() }
+            return
+        }
+        subjReader = r
+        subjReaderEgl = es
+        subjReaderW = w
+        subjReaderH = h
+        subjReaderFrames = 0
+        subjReaderDrops = 0
+        if (!EGL14.eglMakeCurrent(d, es, es, c)) {
+            HookRuntime.log("RASTER 视频景深 reader eglMakeCurrent 失败")
+            detachSubjectReader()
+            return
+        }
+        ensureSubjectProgram()
+        HookRuntime.log(
+            "RASTER 视频景深 AGSL reader 就绪 ${w}×$h（maxImages=$READER_MAX_IMAGES，" +
+                "program=$subjectProgram）",
+        )
+        restoreMainContext()
+    }
+
+    /** 拆 reader 及其 EGLSurface（GL 线程）。View 销毁 / 换尺寸 / 卸链都要走这里。 */
+    private fun detachSubjectReader() {
+        val d = display
+        val es = subjReaderEgl
+        subjReaderEgl = null
+        if (d != null && es != null) runCatching { EGL14.eglDestroySurface(d, es) }
+        runCatching { subjPendingImage?.close() }
+        subjPendingImage = null
+        runCatching { subjReader?.close() }
+        subjReader = null
+        subjReaderW = 0
+        subjReaderH = 0
+        // program 不删：它跟着 EGLContext 一起走；
+        // 尺寸变化重建 reader 时还能直接复用。
+    }
+
+    /** 编「帧 × alpha」那个 program（预乘输出到 reader）。 */
+    private fun ensureSubjectProgram() {
+        if (subjectProgram != 0) return
+        subjectProgram = buildProgram(RasterGlCore.VERT, RasterGlCore.VIDEO_SUBJECT_FRAG)
+        if (subjectProgram == 0) {
+            HookRuntime.log("RASTER 视频景深 主体 shader 编译失败")
+            return
+        }
+        sAPos = GLES20.glGetAttribLocation(subjectProgram, "aPos")
+        sAUv = GLES20.glGetAttribLocation(subjectProgram, "aUv")
+        uSFrame = GLES20.glGetUniformLocation(subjectProgram, "uFrame")
+        uSAlpha = GLES20.glGetUniformLocation(subjectProgram, "uAlpha")
+        uSFrameMat = GLES20.glGetUniformLocation(subjectProgram, "uFrameMat")
+        uSAlphaMat = GLES20.glGetUniformLocation(subjectProgram, "uAlphaMat")
+        uSCrop = GLES20.glGetUniformLocation(subjectProgram, "uCrop")
+        uSDim = GLES20.glGetUniformLocation(subjectProgram, "uDim")
+    }
+
+    /**
+     * 主体层的一帧：`帧 × alpha` → `ImageReader` → hardware Bitmap → AGSL View。
+     *
+     * 纹理是背景刚解码好的那两份，所以这里**不做任何解码**；GL 部分只是一次全屏 blit +
+     * 预乘混合，然后 `wrapHardwareBuffer` 把 buffer 交给主线程。
+     */
+    private fun drawSubjectToReader() {
+        val d = display ?: return
+        val c = context ?: return
+        val es = subjReaderEgl ?: return
+        val reader = subjReader ?: return
+        val vs = videoSrc ?: return
+        val a = alphaSrc ?: return
+        if (subjectProgram == 0) return
+        if (!VideoSubjectOverlay.active()) return
+        if (!VideoSubjectOverlay.canDraw()) {
+            // 不可见时没人取帧 ⇒ 必须把 buffer 池抽干，否则解除隐藏的瞬间会一次涌出好几帧旧画面
+            drainReader(reader)
+            return
+        }
+        if (!EGL14.eglMakeCurrent(d, es, es, c)) return
+        GLES20.glViewport(0, 0, subjReaderW, subjReaderH)
+        GLES20.glClearColor(0f, 0f, 0f, 0f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glEnable(GLES20.GL_BLEND)
+        // 预乘输出：AGSL 那边直接 `eval` 返回，不做反预乘
+        GLES20.glBlendFunc(GLES20.GL_ONE, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+        GLES20.glUseProgram(subjectProgram)
+        GLES20.glEnableVertexAttribArray(sAPos)
+        GLES20.glEnableVertexAttribArray(sAUv)
+        quad?.position(0)
+        GLES20.glVertexAttribPointer(sAPos, 2, GLES20.GL_FLOAT, false, 16, quad)
+        quad?.position(2)
+        GLES20.glVertexAttribPointer(sAUv, 2, GLES20.GL_FLOAT, false, 16, quad)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, vs.texId)
+        GLES20.glUniform1i(uSFrame, 0)
+        GLES20.glUniformMatrix4fv(uSFrameMat, 1, false, vs.texMatrix, 0)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, a.texId)
+        GLES20.glUniform1i(uSAlpha, 1)
+        GLES20.glUniformMatrix4fv(uSAlphaMat, 1, false, a.texMatrix, 0)
+        GLES20.glUniform4f(uSCrop, videoCrop[0], videoCrop[1], videoCrop[2], videoCrop[3])
+        GLES20.glUniform1f(uSDim, dim)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(sAPos)
+        GLES20.glDisableVertexAttribArray(sAUv)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        if (!EGL14.eglSwapBuffers(d, es)) {
+            if (!eglErrLogged) {
+                eglErrLogged = true
+                HookRuntime.log("RASTER 视频景深 AGSL reader swap 失败")
+            }
+            return
+        }
+
+        val img = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return
+        val hb = runCatching { img.hardwareBuffer }.getOrNull()
+        val bmp = if (hb == null) {
+            null
+        } else {
+            runCatching {
+                android.graphics.Bitmap.wrapHardwareBuffer(
+                    hb, android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB),
+                )
+            }.getOrNull()
+        }
+        if (bmp == null) {
+            runCatching { img.close() }
+            return
+        }
+        VideoSubjectOverlay.submitFrame(bmp)
+        // buffer 至少活到下一帧才 close（RenderThread 这一帧可能还在采样它）
+        val stale = subjPendingImage
+        subjPendingImage = img
+        runCatching { stale?.close() }
+        subjReaderFrames++
+        if (subjReaderFrames == 1 || subjReaderFrames % 200 == 0) {
+            HookRuntime.log(
+                "RASTER 视频景深 AGSL 已出帧 ${subjReaderFrames}（drop=$subjReaderDrops）",
+            )
+        }
+    }
+
+    /** 把 reader 队列里的帧全丢掉（不可见时用，防止池满后 `dequeueBuffer` 堵住 GL 线程）。 */
+    private fun drainReader(reader: android.media.ImageReader) {
+        var n = 0
+        while (n++ < READER_MAX_IMAGES) {
+            val i = runCatching { reader.acquireLatestImage() }.getOrNull() ?: break
+            runCatching { i.close() }
+            subjReaderDrops++
+        }
+    }
+
+    // ── 主体层"哪一套"的分发（视频 = TextureView 或 AGSL，图片 = AGSL）──
+
+    private fun subjectFadeOutOnUnlock() {
+        if (videoMode) VideoSubjectOverlay.fadeOutOnUnlock() else RasterOverlay.fadeOutOnUnlock()
+    }
+
+    private fun subjectResetAlpha() {
+        if (videoMode) VideoSubjectOverlay.resetAlpha() else RasterOverlay.resetAlpha()
+    }
+
+    private fun subjectEnterAod() {
+        if (videoMode) VideoSubjectOverlay.onEnterAod() else RasterOverlay.onEnterAod()
+    }
+
+    private fun subjectExitAod() {
+        if (videoMode) VideoSubjectOverlay.onExitAod() else RasterOverlay.onExitAod()
+    }
+
+    private fun subjectDisabled() {
+        // 视频那条只在自己 active 时才有 View；不 active 时 onDisabled 是空操作。
+        if (videoMode) VideoSubjectOverlay.onDisabled() else RasterOverlay.onDisabled()
+    }
+
+    private fun subjectScale(scale: Float) {
+        if (videoMode) VideoSubjectOverlay.setLeashScale(scale) else RasterOverlay.setLeashScale(scale)
+    }
+
+    /**
+     * 视频**背景层**的一帧：整帧铺满，**不做任何位移**。
+     *
+     * 「景深」= 主体压时钟（《02》§3.14.5），由主体层的 TextureView 负责；
+     * 「主体/背景分离位移」是系统另一条链（`TYPE_FRONT_BACK_*`），不是这里要的东西 ——
+     * 2026-11-28 用户明确要求删掉，别再加回来。
+     *
+     * 解码也在这里做（`updateTexImage` 要求 GL 上下文 current）。**alpha 路同样解到这一帧**，
+     * 因为紧接着画主体层时要采样它；帧下标没变时 `decodeFrame` 直接返回，两份挂载不会重复解。
+     */
+    private fun drawVideoScene() {
+        val vs = videoSrc ?: return
+        if (videoProgram == 0) return
+        val n = videoFrames
+        if (n <= 0) return
+        val idx = videoFrameIdx()
+        val a = alphaSrc
+
+        // **异步流水线**（2026-11-28 第二版）：这里只写目标帧号 + 取最新一帧，
+        // 绝不等待解码。解码在 `VideoFrameSource` 自己的 HandlerThread 上跑，
+        // 慢也只是画面跳帧，不会再拖住 `drawMount`（第一版同步解码卡 120ms 的直接原因）。
+        vs.requestFrame(idx)
+        a?.requestFrame(idx)
+        vs.updateTexture()
+        a?.updateTexture()
+        // 每 120 次绘制打一条诊断：`decoded` 涨得比 `out` 慢就说明解码追不上（画面在跳帧），
+        // `cur` 长期落后 `req` 说明 seek 开销大。排查"画面不动/不跟手"先看这一行。
+        if (++videoDrawCount % 20 == 0) {
+            HookRuntime.log(
+                "RASTER 视频 ${vs.stats()}" + (a?.let { "｜alpha ${it.stats()}" } ?: ""),
+            )
+        }
+
+        GLES20.glViewport(0, 0, screenW, screenH)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glUseProgram(videoProgram)
+        GLES20.glEnableVertexAttribArray(vAPos)
+        GLES20.glEnableVertexAttribArray(vAUv)
+        quad?.position(0)
+        GLES20.glVertexAttribPointer(vAPos, 2, GLES20.GL_FLOAT, false, 16, quad)
+        quad?.position(2)
+        GLES20.glVertexAttribPointer(vAUv, 2, GLES20.GL_FLOAT, false, 16, quad)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, vs.texId)
+        GLES20.glUniform1i(uVFrame, 0)
+        GLES20.glUniformMatrix4fv(uVFrameMat, 1, false, vs.texMatrix, 0)
+        GLES20.glUniform4f(uVCrop, videoCrop[0], videoCrop[1], videoCrop[2], videoCrop[3])
+        GLES20.glUniform1f(uVDim, dim)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(vAPos)
+        GLES20.glDisableVertexAttribArray(vAUv)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+    }
+
     private fun drawScene() {
+        if (videoMode) {
+            drawVideoScene()
+            return
+        }
         val key = runningKey ?: return
         val n = images.size
         if (n <= 0 || program == 0) return
@@ -2500,6 +3158,32 @@ internal object RasterRenderer {
     }.getOrElse {
         HookRuntime.log("RASTER meta 读取失败：${it.message}")
         emptyList()
+    }
+
+    /**
+     * 从 meta 里读视频信息（2026-11-28）。
+     *
+     * 判据只有 `video` 非空 —— 视频组和图片组是**互斥**的（浮页点 ✔ 时落地），
+     * 所以不存在"又有图又有视频"的组。
+     */
+    private fun readVideoInfo(ctx: Context, key: String): VideoInfo? = runCatching {
+        val uri = Uri.parse("content://$AUTHORITY/raster/$key/meta")
+        val text = ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        val o = text?.let { org.json.JSONObject(it) } ?: return@runCatching null
+        val v = o.optString("video")
+        if (v.isEmpty()) {
+            null
+        } else {
+            // `videoDepth` 只是"应该有一条 alpha"的意愿；真打开失败时 [startVideo] 会回落单路。
+            VideoInfo(
+                video = v,
+                hasAlpha = o.optBoolean("videoDepth", false),
+                durationMs = o.optLong("videoDurationMs", 0L),
+            )
+        }
+    }.getOrElse {
+        HookRuntime.log("RASTER 视频 meta 读取失败：${it.message}")
+        null
     }
 
     /**

@@ -16,6 +16,8 @@ import androidx.compose.runtime.setValue
 import com.frederic22.hyperextreme.data.AliveControl
 import com.frederic22.hyperextreme.data.AppRestarter
 import com.frederic22.hyperextreme.data.ActivationState
+import com.frederic22.hyperextreme.data.LogoFlag
+import com.frederic22.hyperextreme.data.LogoStore
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.MaskRole
 import com.frederic22.hyperextreme.data.MaskStore
@@ -74,6 +76,100 @@ class MaskUiState(
 
     /** 设置页「锁屏修改 → 使自定义锁屏按钮显示在上层」（作用到 SystemUI 的开关之一）。 */
     var lockScreenButtonOnTop by mutableStateOf(prefs.lockScreenButtonOnTop)
+
+    // ─────────────────────── LOGO 调整（2026-12-02） ───────────────────────
+
+    /** 「我的设置页」开关（`com.android.settings`）。 */
+    var logoSettingsOn by mutableStateOf(prefs.logoSettingsOn)
+
+    /** 「系统更新页」开关（`com.android.updater`）。 */
+    var logoUpdaterOn by mutableStateOf(prefs.logoUpdaterOn)
+
+    /** 五个 dimen：宽 / 高 / 上边距 / 区域高 / 按钮下边距。 */
+    var logoDimen by mutableStateOf(prefs.logoDimen)
+
+    /** 是否已经选过图（决定 summary 显示「已选择」/「跟随 xx 模式」/ null）。 */
+    var logoSettingsLightReady by mutableStateOf(
+        LogoStore.exists(context, LogoStore.SETTINGS, LogoStore.LIGHT),
+    )
+    var logoSettingsDarkReady by mutableStateOf(
+        LogoStore.exists(context, LogoStore.SETTINGS, LogoStore.DARK),
+    )
+    var logoUpdaterLightReady by mutableStateOf(
+        LogoStore.exists(context, LogoStore.UPDATER, LogoStore.LIGHT),
+    )
+    var logoUpdaterDarkReady by mutableStateOf(
+        LogoStore.exists(context, LogoStore.UPDATER, LogoStore.DARK),
+    )
+
+    fun applyLogoSettingsOn(value: Boolean) {
+        logoSettingsOn = value
+        prefs.setLogoSettingsOn(value)
+        // 关掉就清空（2026-12-02 用户要求）：图删掉、状态回到「未选择」。
+        // dimen 不重置 —— 那是布局参数，调好的数值关了再开应该还在。
+        if (!value) clearLogo(LogoStore.SETTINGS)
+        pushLogoFlags()
+    }
+
+    fun applyLogoUpdaterOn(value: Boolean) {
+        logoUpdaterOn = value
+        prefs.setLogoUpdaterOn(value)
+        if (!value) clearLogo(LogoStore.UPDATER)
+        pushLogoFlags()
+    }
+
+    /** 删掉某个页面的两张图并把 UI 状态打回未选择。 */
+    private fun clearLogo(which: String) {
+        scope.launch(Dispatchers.IO) { LogoStore.delete(context, which) }
+        if (which == LogoStore.SETTINGS) {
+            logoSettingsLightReady = false
+            logoSettingsDarkReady = false
+        } else {
+            logoUpdaterLightReady = false
+            logoUpdaterDarkReady = false
+        }
+    }
+
+    /** 改第 [index] 个参数（0 缩放 / 1 上边距 / 2 按钮下边距），超出区间自动夹到边界。 */
+    fun applyLogoDimen(index: Int, value: Float) {
+        if (index !in 0..2) return
+        val range = LogoStore.DIMEN_RANGES[index]
+        val next = logoDimen.copyOf()
+        next[index] = value.coerceIn(range)
+        logoDimen = next
+        prefs.setLogoDimen(next)
+        pushLogoFlags()
+    }
+
+    /** 导入一张 logo（透明检查 + 归一化 + 落盘，IO 线程）。[mode] = light / dark。 */
+    fun importLogo(which: String, mode: String, uri: android.net.Uri) {
+        scope.launch(Dispatchers.IO) {
+            val result = LogoStore.import(context, which, mode, uri)
+            withContext(Dispatchers.Main) {
+                when (result) {
+                    is LogoStore.ImportResult.Ok -> {
+                        val light = mode == LogoStore.LIGHT
+                        if (which == LogoStore.SETTINGS) {
+                            if (light) logoSettingsLightReady = true else logoSettingsDarkReady = true
+                        } else {
+                            if (light) logoUpdaterLightReady = true else logoUpdaterDarkReady = true
+                        }
+                        toast("已选择")
+                    }
+                    LogoStore.ImportResult.NotPng -> toast("请选择 PNG 图片")
+                    LogoStore.ImportResult.NoAlpha ->
+                        toast("请选择带透明背景的 PNG（不透明图会盖住系统材质）", long = true)
+                    LogoStore.ImportResult.AllAlpha -> toast("该图片几乎全透明，换一张", long = true)
+                    LogoStore.ImportResult.DecodeFailed -> toast("图片读取失败")
+                    is LogoStore.ImportResult.SaveFailed -> toast("保存失败：${result.message ?: "未知"}")
+                }
+            }
+        }
+    }
+
+    private fun pushLogoFlags() {
+        LogoFlag.push(logoSettingsOn, logoUpdaterOn, logoDimen)
+    }
 
     /**
      * 「视差壁纸效果」是否开启（背景层在锁屏上生效中）。
@@ -177,6 +273,9 @@ class MaskUiState(
      * 所以真正的同步靠 [refreshLocal]（prefs 监听），这里只是状态镜像。
      */
     var imagePickMode by mutableIntStateOf(prefs.imagePickMode)
+
+    /** 「视频预览时静音」（2026-11-29，默认开）：只管裁剪页的预览播放器。 */
+    var videoPreviewMuted by mutableStateOf(prefs.videoPreviewMuted)
 
     // ─────────────────────────── 检查更新（2026-11-16）───────────────────────────
 
@@ -321,6 +420,7 @@ class MaskUiState(
             homeBgFollowApp = prefs.homeBgFollowApp
             homeBgCustom = prefs.homeBgCustom
             imagePickMode = prefs.imagePickMode
+            videoPreviewMuted = prefs.videoPreviewMuted
             autoUpdateCheck = prefs.autoUpdateCheck
             parallaxActive = prefs.parallaxBgActive
             parallaxHasBg = MaskStore.parallaxExists(context)
@@ -543,6 +643,12 @@ class MaskUiState(
         val v = value.coerceIn(0, 1)
         imagePickMode = v
         prefs.setImagePickMode(v)
+    }
+
+    /** 「视频预览时静音」（2026-11-29）：裁剪页预览播放器是否静音。 */
+    fun applyVideoPreviewMuted(value: Boolean) {
+        videoPreviewMuted = value
+        prefs.setVideoPreviewMuted(value)
     }
 
     /** 选好 / 清掉「自定义主页背景」（2026-11-25）：传时间戳，清空传 0。 */

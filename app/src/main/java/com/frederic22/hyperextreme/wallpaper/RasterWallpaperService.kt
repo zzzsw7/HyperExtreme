@@ -14,6 +14,7 @@ import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLUtils
 import android.os.FileObserver
@@ -25,7 +26,9 @@ import android.util.Log
 import android.view.Surface
 import android.view.SurfaceHolder
 import com.frederic22.hyperextreme.data.RasterStore
+import com.frederic22.hyperextreme.data.RunLog
 import com.frederic22.hyperextreme.hook.RasterGlCore
+import com.frederic22.hyperextreme.hook.VideoFrameSource
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -38,7 +41,7 @@ import kotlin.math.roundToInt
  *
  * ## 与 LSPosed 链的关系
  *
- * 两条链**互斥**，共用同一份图片缓存（`files/raster/<id>/`）与同一份擦除公式
+ * 两条链**互斥**，共用同一份缓存目录（`files/raster/<id>/`，图片或视频）与同一份擦除公式
  * （[RasterGlCore]）。区别只在"画到哪儿"：
  *
  * | | LSPosed 链（`hook.RasterRenderer`） | 本类 |
@@ -113,6 +116,21 @@ class RasterWallpaperService : WallpaperService() {
 
         // ── 内容 ──
         private var images: List<String> = emptyList()
+
+        // ── 视频播放（2026-12-02，免 root 模式）──
+        //
+        // 服务链没有 View 层可以挂 `TextureView`，所以走
+        // `MediaCodec → Surface(SurfaceTexture) → 外部纹理 → 全屏 quad`：
+        // `onFrameAvailable` 触发一次重绘，`drawVideoScene` 里 `updateTexImage` 后直接画。
+        // 只做**背景层**（免 root 本来就不支持景深），不参与栅格擦除 —— 视频模式下 `drawScene`
+        // 第一行就分流，静态图那套 from/to 混合完全不执行。
+        private var videoProgram = 0
+        private var vPos = 0
+        private var vUv = 0
+        private var vTex = 0
+        private var vMtx = 0
+        private var vCrop = 0
+        private var vDim = 0
         private var groupDir: File? = null
         private var loadedKey: String? = null
         private var loadedStamp = 0L
@@ -291,6 +309,9 @@ class RasterWallpaperService : WallpaperService() {
             val h = gl ?: return
             h.post {
                 surfaceReady = false
+                // 只放帧源、**保留 `currentVideoFile`** —— surface 重建（换壁纸尺寸 /
+                // 旋转 / 重新应用）后 `eglInit` 会按同一个文件重新起播，否则就是黑屏。
+                runCatching { releaseVideoSource() }
                 runCatching {
                     display?.let { d ->
                         EGL14.eglMakeCurrent(
@@ -573,6 +594,49 @@ class RasterWallpaperService : WallpaperService() {
             surface = s
             check(EGL14.eglMakeCurrent(d, s, s, context)) { "eglMakeCurrent 失败" }
             if (program == 0) buildProgram()
+            // 上下文重建后旧纹理全失效 ⇒ 按当前文件重新起播（组没变时 loadGroup 会早退）。
+            currentVideoFile?.let { startVideo(it) }
+        }
+
+        /**
+         * 视频播放程序（`samplerExternalOES`）。
+         *
+         * 为什么不复用 `RasterGlCore.FRAG`：那个程序吃的是两张 `sampler2D`（from/to 混合 +
+         * 一整套栅格/折射/霜化计算）。`SurfaceTexture` 给的是 **外部纹理**，`sampler2D` 绑不了，
+         * 硬改那份共享 shader 会波及 hook 链。这里单独一份最小程序，只画背景。
+         */
+        private fun buildVideoProgram() {
+            if (videoProgram != 0) return
+            val vp = runCatching {
+                // 共用 hook 链的顶点着色器与视频片元着色器（`samplerExternalOES` + cover 裁剪），
+                // 不自己再写一份 —— 那份已经真机跑了一年，字节和 uniform 名都是对的。
+                val vvs = compile(GLES20.GL_VERTEX_SHADER, RasterGlCore.VERT)
+                val vfs = compile(GLES20.GL_FRAGMENT_SHADER, RasterGlCore.VIDEO_FRAG)
+                val p = GLES20.glCreateProgram()
+                GLES20.glAttachShader(p, vvs)
+                GLES20.glAttachShader(p, vfs)
+                GLES20.glLinkProgram(p)
+                val st = IntArray(1)
+                GLES20.glGetProgramiv(p, GLES20.GL_LINK_STATUS, st, 0)
+                check(st[0] == GLES20.GL_TRUE) { "video link 失败：${GLES20.glGetProgramInfoLog(p)}" }
+                GLES20.glDeleteShader(vvs)
+                GLES20.glDeleteShader(vfs)
+                p
+            }.getOrElse {
+                log("视频程序编译失败：${it.message}")
+                return
+            }
+            vPos = GLES20.glGetAttribLocation(vp, "aPos")
+            vUv = GLES20.glGetAttribLocation(vp, "aUv")
+            // ⚠️ uniform 名必须与 `RasterGlCore.VIDEO_FRAG` 里声明的一字不差。
+            // 我第一版写成了 `uVFrame` / `uVFrameMat` / `uVCrop` / `uVDim`（那是
+            // `RasterRenderer` 里**变量名**，不是 shader 里的名字）⇒ 四个 location 全是 -1，
+            // `glUniform*` 静默不生效 ⇒ 采样坐标全错、纯黑（2026-12-02 用户实测"实机全黑"）。
+            vTex = GLES20.glGetUniformLocation(vp, "uFrame")
+            vMtx = GLES20.glGetUniformLocation(vp, "uFrameMat")
+            vCrop = GLES20.glGetUniformLocation(vp, "uCrop")
+            vDim = GLES20.glGetUniformLocation(vp, "uDim")
+            videoProgram = vp
         }
 
         private fun buildProgram() {
@@ -588,6 +652,7 @@ class RasterWallpaperService : WallpaperService() {
             GLES20.glDeleteShader(vs)
             GLES20.glDeleteShader(fs)
             program = p
+            buildVideoProgram()
             aPos = GLES20.glGetAttribLocation(p, "aPos")
             aUv = GLES20.glGetAttribLocation(p, "aUv")
             uFromTex = GLES20.glGetUniformLocation(p, "uFrom")
@@ -715,15 +780,27 @@ class RasterWallpaperService : WallpaperService() {
             if (!force && key == loadedKey && stamp == loadedStamp) return
             val dir = File(RasterStore.root(ctx), key)
             val group = RasterStore.load(dir)
-            if (group == null || group.items.isEmpty()) {
+            // 视频组的**素材在 `video` 字段，`items` 是空的**（视频光栅 2026-11-03 引入）。
+            // 这个服务只有 GL 静态图链、没有解码器 ⇒ 从前 `items.isEmpty()` 直接 return，
+            // 系统壁纸页预览就是**纯黑**（用户 2026-12-02 报）。用封面帧兜底，至少能看到画面。
+            val names = group?.items?.ifEmpty {
+                // 用 `homeCoverFile`（视频组 = `.cover_hi.jpg`，1200 短边）：`cover.jpg` 只有
+                // 540 宽，铺满 1200px 屏会糊一倍多。
+                group.homeCoverFile?.takeIf { it.isFile }?.let { listOf(it.name) } ?: emptyList()
+            }
+            if (group == null || names.isNullOrEmpty()) {
                 log("组不存在或为空：$key")
                 loadedKey = key
                 loadedStamp = stamp
                 return
             }
             dropTextures()
-            images = group.items
+            images = names
             groupDir = dir
+            // 视频组：起播背景层（免 root 不支持景深，只画视频本身）。
+            // ⚠️ `SurfaceTexture` / 外部纹理都要 GL 上下文 ⇒ 丢回 GL 线程。
+            val videoFile = group.videoFile
+            gl?.post { if (videoFile != null) startVideo(videoFile) else stopVideo() }
             loadedKey = key
             loadedStamp = stamp
             // 张数变了 ⇒ 归位点跟着重算（关镜像时是中点，n 一变就换一张）。
@@ -882,9 +959,130 @@ class RasterWallpaperService : WallpaperService() {
 
         // ─────────────────────────── 绘制 ───────────────────────────
 
+        // ─────────────────────────── 视频背景层（2026-12-02）───────────────────────────
+        //
+        // **复用 hook 链那套已验证的流水线**（`VideoFrameSource` + `RasterGlCore.VIDEO_FRAG`）。
+        // 关键：**不是循环播放**，而是像图片一样由传感器驱动 —— `pan` 决定看第几帧，
+        // `requestFrame` 异步 seek/解码，GL 线程只 `updateTexture` 取最新帧、永不等待。
+        // 第一版自己写 MediaCodec 循环播放是错的：视频会自顾自地放，和传感器完全脱节。
+
+        private var videoSrc: VideoFrameSource? = null
+        private var videoFrames = 0
+
+        /** 当前组的视频文件。`Surface` 重建后要拿它重新起播（否则换壁纸尺寸/旋转后黑屏）。 */
+        private var currentVideoFile: File? = null
+
+        /** cover 裁剪：`[scaleX, scaleY, offX, offY]`（采样时算，CPU 不裁）。 */
+        private var videoCrop = floatArrayOf(1f, 1f, 0f, 0f)
+
+        /** 起播。**必须在 GL 线程**（`VideoFrameSource` 要建 GL 纹理）。 */
+        private fun startVideo(file: File) {
+            stopVideo()
+            if (screenW <= 0 || screenH <= 0) return
+            if (videoProgram == 0) buildVideoProgram()
+            if (videoProgram == 0) return
+            runCatching {
+                val pfd = android.os.ParcelFileDescriptor.open(
+                    file,
+                    android.os.ParcelFileDescriptor.MODE_READ_ONLY,
+                )
+                val src = VideoFrameSource(pfd, "wallpaper")
+                videoSrc = src
+                currentVideoFile = file
+                videoFrames = src.frameCount
+                // cover：源比例 vs 屏幕比例 → 铺满、居中裁（视频每帧裁不起，只能在采样时做）。
+                val sa = src.width.toFloat() / src.height
+                val da = screenW.toFloat() / screenH
+                videoCrop = if (sa > da) {
+                    val sx = da / sa
+                    floatArrayOf(sx, 1f, (1f - sx) / 2f, 0f)
+                } else {
+                    val sy = sa / da
+                    floatArrayOf(1f, sy, 0f, (1f - sy) / 2f)
+                }
+                log("视频就绪：${src.width}×${src.height}，$videoFrames 帧")
+                // release 包的 logcat 被 HyperOS 白名单挡了，关键事件落到 run_log 才看得到。
+                RunLog.append(
+                    applicationContext,
+                    "光栅壁纸 · 服务视频起播",
+                    listOf(
+                        "文件 ${file.name}（${file.length() / 1024} KB）",
+                        "尺寸 ${src.width}×${src.height}，$videoFrames 帧",
+                    ),
+                )
+            }.onFailure {
+                log("视频启动失败：${it.javaClass.simpleName} ${it.message}")
+                RunLog.append(
+                    applicationContext,
+                    "光栅壁纸 · 服务视频起播失败",
+                    listOf(
+                        "${it.javaClass.simpleName}: ${it.message}",
+                        "文件 ${file.name}（${file.length() / 1024} KB）",
+                    ),
+                    ok = false,
+                )
+            }
+        }
+
+        /** 只放资源、**不清文件**（surface 销毁用；重建后还要按同一个文件重起）。 */
+        private fun releaseVideoSource() {
+            runCatching { videoSrc?.release() }
+            videoSrc = null
+            videoFrames = 0
+        }
+
+        /** 切组时用：连当前文件一起清掉。 */
+        private fun stopVideo() {
+            releaseVideoSource()
+            currentVideoFile = null
+        }
+
+        private fun drawVideoScene() {
+            val src = videoSrc ?: return
+            val n = videoFrames
+            if (n <= 0) return
+            val idx = if (n <= 1) {
+                0
+            } else {
+                ((abs(pan) / panMaxRad).coerceIn(0f, 1f) * (n - 1))
+                    .roundToInt().coerceIn(0, n - 1)
+            }
+            src.requestFrame(idx)
+            src.updateTexture()
+            // 异步流水线：`requestFrame` 刚发出时这一帧还没解出来，`updateTexture` 拿到的是空纹理。
+            // 图片组靠传感器 50Hz 持续重绘自然就补上了，但服务里**静止时不重绘** ⇒ 首帧空
+            // 就一直是黑的（用户 2026-12-02 实测「实机全黑」）。这里主动排一次重试，
+            // 直到解码跟上为止；出帧后 `decodedIdx == idx` 就不再排。
+            if (src.decodedIdx != idx) {
+                gl?.postDelayed({ dirty = true; requestDraw(force = true) }, 32)
+            }
+            GLES20.glViewport(0, 0, screenW, screenH)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glUseProgram(videoProgram)
+            GLES20.glEnableVertexAttribArray(vPos)
+            GLES20.glEnableVertexAttribArray(vUv)
+            quad?.position(0)
+            GLES20.glVertexAttribPointer(vPos, 2, GLES20.GL_FLOAT, false, 16, quad)
+            quad?.position(2)
+            GLES20.glVertexAttribPointer(vUv, 2, GLES20.GL_FLOAT, false, 16, quad)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, src.texId)
+            GLES20.glUniform1i(vTex, 0)
+            GLES20.glUniformMatrix4fv(vMtx, 1, false, src.texMatrix, 0)
+            GLES20.glUniform4f(vCrop, videoCrop[0], videoCrop[1], videoCrop[2], videoCrop[3])
+            GLES20.glUniform1f(vDim, 1f)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(vPos)
+            GLES20.glDisableVertexAttribArray(vUv)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        }
+
         private fun drawFrame(force: Boolean = false) {
             if (!visible || !surfaceReady || destroyed) return
-            if (program == 0 || screenW <= 0 || screenH <= 0 || images.isEmpty()) return
+            if (program == 0 || screenW <= 0 || screenH <= 0) return
+            if (images.isEmpty() && videoSrc == null) return
             val d = display ?: return
             val s = surface ?: return
             val f = fValue()
@@ -897,6 +1095,11 @@ class RasterWallpaperService : WallpaperService() {
         }
 
         private fun drawScene() {
+            // 视频模式：只画背景层（免 root 本来就不支持景深 / 栅格擦除）。
+            if (videoSrc != null) {
+                drawVideoScene()
+                return
+            }
             val n = images.size
             if (n <= 0) return
 

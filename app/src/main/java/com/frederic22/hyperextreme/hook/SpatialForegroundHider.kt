@@ -248,6 +248,7 @@ internal object SpatialForegroundHider {
                 if (!enabled()) {
                     SpatialOverlay.onDisabled()
                     RasterOverlay.onDisabled()
+                    VideoSubjectOverlay.onDisabled()
                     AliveOverlay.onDisabled()
                     return@runCatching
                 }
@@ -295,6 +296,7 @@ internal object SpatialForegroundHider {
             // 光栅：**保留位图**（v1.22.108）—— 让路是高频短时事件，
             // 释放后重新 attach 要读盘 + decode 1200×2670，人像会慢半拍。
             RasterOverlay.onDisabled(keepBitmaps = true)
+            VideoSubjectOverlay.onDisabled()
             AliveOverlay.onDisabled()
             AliveOverlay.detachSystemSubject(layer)
             if (layer.visibility != View.VISIBLE) layer.visibility = View.VISIBLE
@@ -309,20 +311,29 @@ internal object SpatialForegroundHider {
             return
         }
 
-        if (SpatialOverlay.active() || RasterOverlay.active()) {
+        if (SpatialOverlay.active() || RasterOverlay.active() || VideoSubjectOverlay.active()) {
             // 新链：我们的主体顶替系统主体 ⇒ 把系统那个 ImageView **从父容器摘掉**（问题 2：
             // 设 INVISIBLE 会被系统的 folme onBegin 每帧翻回来），整层留着（它管着我们的
             // View 的显隐、模糊、解锁退场）。
             //
-            // ⚠️ 两套壁纸**互斥**：`keyguard_foreground_layer` 只有一个，谁在跑谁占，
-            //    另一条链必须当场收口 —— 否则两个主体会叠在同一层上（2026-11-04）。
+            // ⚠️ 三套壁纸**互斥**：`keyguard_foreground_layer` 只有一个，谁在跑谁占，
+            //    其余必须当场收口 —— 否则会叠在同一层上（2026-11-04）。
+            //
+            // 2026-11-28：视频光栅走 `VideoSubjectOverlay`（TextureView），与图片的
+            // `RasterOverlay`（AGSL）**互斥** —— 视频组里 `RasterOverlay.active()` 恒 false。
             if (SpatialOverlay.active()) {
                 SpatialOverlay.detachSystemSubject(layer)
                 SpatialOverlay.ensure(layer)
                 RasterOverlay.onDisabled()
+                VideoSubjectOverlay.onDisabled()
+            } else if (VideoSubjectOverlay.active()) {
+                VideoSubjectOverlay.detachSystemSubject(layer)
+                VideoSubjectOverlay.ensure(layer)
+                RasterOverlay.onDisabled()
             } else {
                 RasterOverlay.detachSystemSubject(layer)
                 RasterOverlay.ensure(layer)
+                VideoSubjectOverlay.onDisabled()
                 SpatialOverlay.onDisabled()
             }
             logOnceDepth()
@@ -332,6 +343,7 @@ internal object SpatialForegroundHider {
         // 旧链：整层压掉
         SpatialOverlay.onDisabled()
         RasterOverlay.onDisabled()
+        VideoSubjectOverlay.onDisabled()
         // Alive 有主体 ⇒ 不压层：**摘掉系统主体 + 自己插一个主体 View**。
         // ⚠️ 与光栅（`RasterOverlay`）逐字同构。不能只"保留层 + 换系统那个 ImageView 的图"——
         //    那张图的 drawable / alpha / visibility 全由 KeyguardPanelViewController 每帧重算，
@@ -420,6 +432,7 @@ internal object SpatialForegroundHider {
         if (layer.visibility != View.VISIBLE) return
         val expected = when {
             SpatialOverlay.active() -> SpatialOverlay.attachedView()
+            VideoSubjectOverlay.active() -> VideoSubjectOverlay.attachedView()
             RasterOverlay.active() -> RasterOverlay.attachedView()
             aliveDepthOn -> AliveOverlay.attachedView()
             else -> return
@@ -509,6 +522,7 @@ internal object SpatialForegroundHider {
         // 三套壁纸（空间 / 光栅 / Alive）共用同一层，缩放口径也必须一致 —— 谁在跑谁吃这个值。
         SpatialOverlay.setLeashScale(scale)
         RasterOverlay.setLeashScale(scale)
+        VideoSubjectOverlay.setLeashScale(scale)
         AliveOverlay.setLeashScale(scale)
     }
 

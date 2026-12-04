@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.frederic22.hyperextreme.data.RasterStore
+import com.frederic22.hyperextreme.ui.icons.AddIcon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Icon
@@ -61,8 +62,11 @@ import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.blur.BlendColorEntry
 import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.textureBlur
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.Add
+import top.yukonga.miuix.kmp.glass.glassPanel
+import top.yukonga.miuix.kmp.material.GlassDefaults
+import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
+import top.yukonga.miuix.kmp.material.GlassMaterials
+import top.yukonga.miuix.kmp.material.GlassShape
 import top.yukonga.miuix.kmp.squircle.SquircleDefaults
 import top.yukonga.miuix.kmp.squircle.addSquircleRect
 import top.yukonga.miuix.kmp.squircle.squircleClip
@@ -339,7 +343,7 @@ internal fun NewCard(
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
-                    imageVector = MiuixIcons.Add,
+                    imageVector = AddIcon,
                     contentDescription = "新建",
                     tint = MiuixTheme.colorScheme.onPrimary,
                     modifier = Modifier.size(cardW * ADD_ICON_RATIO),
@@ -559,42 +563,91 @@ internal class SquircleShape(private val corner: Dp) : Shape {
  * 封面卡内底部的**状态胶囊**（2026-11-13）：光栅 `16张 镜像开`、空间 `已计算缓存`、
  * Alive `启航` / `留光` —— 文案由各页在 `CoverItem.badge` 里算好传进来，这里只管画。
  *
- * 放在**每张卡自己**的底部（不是页面级浮动层）⇒ 随卡片移动、一直显示。
+ * 放在**每张卡自己**的底部（不是页面级浮动列）⇒ 随卡片移动、一直显示。
  * 纯展示：没有 `clickable`、没有 ripple（用户明确「不是拿来点的」）。
  *
- * 玻璃 = miuix `textureBlur`，`backdrop` 是**这张卡自己的封面**（`CoverCarousel` 里
- * 每张卡各建一个，胶囊在 backdrop 层外）。叠色与文字按主题反色（用户 2026-11-13 定）：
- * * 浅色主题：黑 **35%** 底 + **白字**
- * * 深色主题：白 **35%** 底 + **黑字**
- * AGSL 不可用时退回同一叠色的纯半透明底。
+ * ## 两种材质
+ *
+ * * **[glass] = true（默认，2026-11-29 起卡片流全量）**：miuix **glass** 材质
+ *   （`Modifier.glassPanel` + `puredThinGlass` + `GlassEdgeStrokes`），与顶栏圆钮、底栏玻璃卡
+ *   同一条 AGSL 管线。多一圈边缘高光/色调，是「玻璃」而不是「磨砂」。
+ *   **配色跟主题深浅走**（用户 2026-11-29）：浅色主题浅玻璃 + 黑字、深色主题深玻璃 + 白字。
+ *   [forceDark] 时不跟主题、固定深色玻璃（裁剪页背景永远是视频画面，暗底白字最稳）。
+ * * **[glass] = false（旧，仅作回退）**：miuix `textureBlur` 18dp + 单层叠色。
+ *   叠色与文字按主题**反色**（用户 2026-11-13 定）：浅色主题黑 **35%** + 白字、
+ *   深色主题白 35% + 黑字。
+ *
+ * 两种材质在 AGSL 不可用 / `backdrop == null` 时都退回同一叠色的半透明底。
  */
 @Composable
 internal fun CoverBadge(
     text: String,
     backdrop: Backdrop?,
     modifier: Modifier = Modifier,
+    /** `true` = miuix glass 材质（默认）；`false` = 老的 `textureBlur`，仅作回退。 */
+    glass: Boolean = true,
+    /** 只在 [glass] 时生效：固定深色玻璃 + 白字，不跟主题走。 */
+    forceDark: Boolean = false,
+    /** 时间类文本（`0:02 | 0:06`）用等宽数字，逐帧刷新时胶囊宽度不跳。 */
+    tabularDigits: Boolean = false,
 ) {
-    val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
-    val tint = if (dark) Color.White.copy(alpha = 0.35f) else Color.Black.copy(alpha = 0.35f)
-    val content = if (dark) Color.Black else Color.White
-    val shape = remember { SquircleShape(16.dp) }
-    val glass = if (backdrop != null) {
-        val colors = BlurDefaults.blurColors(
-            blendColors = listOf(BlendColorEntry(color = tint)),
-        )
-        modifier.textureBlur(
-            backdrop = backdrop,
-            shape = shape,
-            blurRadius = 18f,
-            colors = colors,
-        )
-    } else {
-        modifier.background(tint, shape)
+    // 判 dark 用 `background`：与 `rememberGlassCardModifier` / 底栏 / 顶栏同一个口径。
+    val themeDark = MiuixTheme.colorScheme.background.luminance() < 0.5f
+    // glass 的深浅：forceDark 时强制 true，否则跟主题
+    val glassDark = forceDark || themeDark
+    // ⚠️ 两套**语义不同**的配色，不能混：
+    //   glass        → 正常深浅（深色主题 = 深玻璃 + 白字）
+    //   textureBlur  → 反色（深色主题 = 白 35% 底 + 黑字），这是 2026-11-13 为封面拉对比定的
+    val tint = when {
+        glass && glassDark -> Color.Black.copy(alpha = 0.45f)
+        glass -> Color.White.copy(alpha = 0.45f)
+        themeDark -> Color.White.copy(alpha = 0.35f)
+        else -> Color.Black.copy(alpha = 0.35f)
     }
-    Box(modifier = glass, contentAlignment = Alignment.Center) {
+    val content = if (glass) {
+        if (glassDark) Color.White else Color.Black
+    } else {
+        if (themeDark) Color.Black else Color.White
+    }
+
+    val squircle = remember { SquircleShape(16.dp) }
+    val glassShape = remember { GlassShape(16.dp) }
+    val surface = when {
+        glass -> modifier.glassPanel(
+            backdrop = backdrop,
+            shape = glassShape,
+            style = GlassDefaults.style(isDark = glassDark),
+            material = GlassMaterials.puredThinGlass(glassDark),
+            stroke = GlassEdgeStrokes.forTheme(glassDark),
+            // 贴着卡片底边，加阴影反而脏（用户 2026-11-29）
+            shadow = null,
+            // 与顶栏圆钮 / 底栏玻璃卡一致：卡面由 material 提供，不做折射
+            shading = false,
+            fallback = Modifier.clip(glassShape).background(tint),
+        )
+        backdrop != null -> {
+            val colors = BlurDefaults.blurColors(
+                blendColors = listOf(BlendColorEntry(color = tint)),
+            )
+            modifier.textureBlur(
+                backdrop = backdrop,
+                shape = squircle,
+                blurRadius = 18f,
+                colors = colors,
+            )
+        }
+        else -> modifier.background(tint, squircle)
+    }
+    // `tnum` = 等宽数字字形（字体不支持时就是普通数字，不会报错）
+    val textStyle = if (tabularDigits) {
+        MiuixTheme.textStyles.body2.copy(fontFeatureSettings = "tnum")
+    } else {
+        MiuixTheme.textStyles.body2
+    }
+    Box(modifier = surface, contentAlignment = Alignment.Center) {
         Text(
             text = text,
-            style = MiuixTheme.textStyles.body2,
+            style = textStyle,
             color = content,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )

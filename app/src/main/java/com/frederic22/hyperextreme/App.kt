@@ -10,6 +10,7 @@ import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.MaskStore
 import com.frederic22.hyperextreme.data.ParallaxCoverFlag
 import com.frederic22.hyperextreme.data.ParallaxFeed
+import com.frederic22.hyperextreme.data.LogoFlag
 import com.frederic22.hyperextreme.data.RasterFlag
 import com.frederic22.hyperextreme.data.SpatialFlag
 import com.frederic22.hyperextreme.wallpaper.SpatialServiceMode
@@ -118,6 +119,10 @@ class App : Application() {
                 prefs.rasterSettle,
                 rasterMirror,
             )
+            // 「LOGO 调整」（2026-12-02）：两个开关 + 五个 dimen 一起补推。
+            // settings / updater 进程里的 hook 只认属性（读不到模块私有 prefs），
+            // `debug.*` 不持久化 ⇒ 每次启动都要补回，否则重开机后换过的 logo 会打回原版。
+            LogoFlag.push(prefs.logoSettingsOn, prefs.logoUpdaterOn, prefs.logoDimen)
             // 开关开着但图可能失效（重装/换图）——启动时再推一次给 miwallpaper。
             if (prefs.parallaxCoverDesktop) {
                 Thread { runCatching { ParallaxFeed.push(this) } }.apply { isDaemon = true }.start()

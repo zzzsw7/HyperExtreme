@@ -21,6 +21,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +32,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import com.frederic22.hyperextreme.ui.effect.BgEffectBackground
+import com.frederic22.hyperextreme.ui.icons.ChevronForwardIcon
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.graphics.BlendMode as ComposeBlendMode
@@ -46,8 +48,6 @@ import top.yukonga.miuix.kmp.material.GlassMaterials
 import top.yukonga.miuix.kmp.material.GlassShape
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
-import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
-import top.yukonga.miuix.kmp.blur.ProgressiveBlur
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -67,8 +67,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.graphics.ColorFilter
@@ -90,6 +88,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
@@ -105,6 +104,7 @@ import com.frederic22.hyperextreme.data.MaskRole
 import com.frederic22.hyperextreme.data.HomeBg
 import com.frederic22.hyperextreme.data.HomeCover
 import com.frederic22.hyperextreme.spatial.SpatialCrop
+import com.frederic22.hyperextreme.data.LogoStore
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.MaskProvider
 import com.frederic22.hyperextreme.data.MiuiWallpaperPackageName
@@ -126,8 +126,7 @@ import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.ChevronForward
+import top.yukonga.miuix.kmp.glass.GlassTextField
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
@@ -265,24 +264,9 @@ internal fun HomeTab(
         // 0→1 渐变」，两者**视觉效果完全等价**，但结构才和 `GlassTopAppBar` 一致 —— 照抄它的
         // `colors` / `scrim` 时，那些层只作用在这条带的范围内，不会盖满整页。
         val fadeBandHeight = fadeStartFromBottom + bandHeight
-        // 下面这套参数逐项照 `GlassTopAppBar`（rc01 版，2026-11-26 用户定）：
-        //   curve 0.25 / radius 80 / colors = surface 20% / scrim 0.50→0 / graphicsLayer alpha=1。
-        // 唯一按方向镜像的是渐变与 scrim（顶栏 Top、这里 Bottom）。
-        val surfaceColor = MiuixTheme.colorScheme.surface
-        val homeBlendColors = remember(surfaceColor) {
-            listOf(BlendColorEntry(surfaceColor.copy(alpha = 0.2f)))
-        }
-        val homeBlurColors = BlurDefaults.blurColors(blendColors = homeBlendColors)
-        val homeScrimBrush = remember(surfaceColor) {
-            Brush.verticalGradient(
-                0f to Color.Transparent,
-                0.10f to surfaceColor.copy(alpha = 0.05f),
-                0.25f to surfaceColor.copy(alpha = 0.16f),
-                0.5f to surfaceColor.copy(alpha = 0.32f),
-                0.75f to surfaceColor.copy(alpha = 0.44f),
-                1f to surfaceColor.copy(alpha = 0.50f),
-            )
-        }
+        // 参数已收口到 [GlassFadeBand]（2026-11-30 跟 miuix rc03：32f / curve 0.6 /
+        // 不再传 colors / scrim 0.56→0）。历史：2026-11-26 曾逐项照抄 rc01 的顶栏带
+        // （80f / curve 0.25 / surface 20% 调色 / scrim 0.50→0）。
         // 这一层只干一件事：把「壁纸 + 那条 60dp 渐进模糊」的**合成结果**录给卡片采样
         //（2026-11-25 方案 A）。`wallpaper` 仍是内层、`progressiveTextureBlur` 照旧采它。
         // ⚠️ 卡片在下面 `Column` 里、是这层 Box 的**兄弟** ⇒ 不会把自己录进 backdrop。
@@ -333,28 +317,15 @@ internal fun HomeTab(
                     )
                 }
             }
-            // 卡片区上沿的渐进模糊（2026-11-26 整套照 `GlassTopAppBar` 的带搬）：
-            // 只覆盖 [fadeBandHeight] 这一段（底满 → 顶 0），绘制在卡片**下面** ⇒
-            // 卡片之间的缝隙能看到「模糊的壁纸」，卡片本身不受影响。
+            // 卡片区上沿的渐进模糊：只覆盖 [fadeBandHeight] 这一段（底满 → 顶 0），
+            // 绘制在卡片**下面** ⇒ 卡片之间的缝隙能看到「模糊的壁纸」，卡片本身不受影响。
             // ⚠️ 别用 `textureBlur + DstIn` 手搓：那只是让模糊层变透明、半径恒定（2026-11-24 踩过）。
-            Box(
+            GlassFadeBand(
+                backdrop = wallpaper,
+                height = fadeBandHeight,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(fadeBandHeight)
-                    .graphicsLayer { alpha = 1f }
-                    .progressiveTextureBlur(
-                        backdrop = wallpaper,
-                        shape = RectangleShape,
-                        gradient = ProgressiveBlur.Bottom.copy(curve = 0.25f),
-                        blurRadius = 80f,
-                        colors = homeBlurColors,
-                        enabled = true,
-                    )
-                    .drawWithContent {
-                        drawContent()
-                        drawRect(brush = homeScrimBrush)
-                    },
+                    .fillMaxWidth(),
             )
         }
         Column(
@@ -484,6 +455,14 @@ internal fun FunctionHome(onOpen: (DetailPage) -> Unit) {
             title = "系统界面",
             onClick = { onOpen(DetailPage.SystemUi) },
         )
+        // 「LOGO调整」（2026-12-02）：换「我的设置页 / 系统更新页」的 logo + 调四个布局参数。
+        // 卡片标题叫「设置」—— 被改的两个页面都藏在设置里（用户 2026-12-02 定：
+        // 「LOGO调整」留给二级页里那张卡片的标题）。
+        AppEntryCard(
+            packageName = "com.android.settings",
+            title = "设置",
+            onClick = { onOpen(DetailPage.LogoAdjust) },
+        )
     }
 }
 
@@ -536,7 +515,7 @@ private fun AppEntryCard(packageName: String, title: String, onClick: () -> Unit
             // 原来这里是 miuix 的 `Icon`（默认 24dp），卡片右侧那个箭头明显偏大（2026-09-29 用户指出）。
             // 两处共用同一份写法，别再各写一套。
             Image(
-                imageVector = MiuixIcons.ChevronForward,
+                imageVector = ChevronForwardIcon,
                 contentDescription = null,
                 colorFilter = ColorFilter.tint(MiuixTheme.colorScheme.onSurfaceVariantActions),
                 modifier = Modifier.size(16.dp),
@@ -597,7 +576,7 @@ private fun RunningWallpaperCard(
                 }
                 Spacer(Modifier.width(8.dp))
                 Image(
-                    imageVector = MiuixIcons.ChevronForward,
+                    imageVector = ChevronForwardIcon,
                     contentDescription = null,
                     colorFilter = ColorFilter.tint(MiuixTheme.colorScheme.onSurfaceVariantActions),
                     modifier = Modifier.size(16.dp),
@@ -663,7 +642,7 @@ private fun RunningWallpaperCard(
             }
             Spacer(Modifier.width(8.dp))
             Image(
-                imageVector = MiuixIcons.ChevronForward,
+                imageVector = ChevronForwardIcon,
                 contentDescription = null,
                 colorFilter = ColorFilter.tint(MiuixTheme.colorScheme.onSurfaceVariantActions),
                 modifier = Modifier.size(16.dp),
@@ -1266,6 +1245,9 @@ private fun ParallaxParamsCard(state: MaskUiState, modifier: Modifier = Modifier
 
 /**
  * 「参数调整」卡里的一行滑块 —— 标题行右侧实时数值 + 全宽 Slider。
+ *
+ * @param summary 标题下方的说明文字（miuix `BasicComponent` 的正文位）。默认 null = 不显示；
+ *   光栅页的「最大幅度角度」用它标注「仅在应用图片时生效」（2026-11-29 用户要求）。
  */
 @Composable
 internal fun ParallaxSliderRow(
@@ -1276,6 +1258,7 @@ internal fun ParallaxSliderRow(
     range: ClosedFloatingPointRange<Float>,
     steps: Int,
     enabled: Boolean = true,
+    summary: String? = null,
     onValueChange: (Float) -> Unit,
     onFinished: () -> Unit,
 ) {
@@ -1283,6 +1266,7 @@ internal fun ParallaxSliderRow(
     val safeRange = if (range.endInclusive > range.start) range else 0f..1f
     BasicComponent(
         title = title,
+        summary = summary,
         endActions = {
             Text(
                 text = text,
@@ -1415,6 +1399,15 @@ internal fun SettingsTab(
                 checked = state.homeBgFollowApp,
                 onCheckedChange = { state.applyHomeBgFollowApp(it) },
             )
+        }
+        // 独立一张卡（2026-12-02 用户要求）：自定义背景 + 它的子项单独成卡。
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(top = 12.dp),
+            insideMargin = PaddingValues(0.dp),
+        ) {
             // 自定义背景：未选无 summary，选了显示「已选择」。⚠️ `BasicComponent` 不自带箭头。
             BasicComponent(
                 title = "自定义背景",
@@ -1474,6 +1467,13 @@ internal fun SettingsTab(
                 options = listOf("系统相册组件", "系统文件管理组件"),
                 selectedIndex = state.imagePickMode,
                 onSelect = { state.applyImagePickMode(it) },
+            )
+            // 「视频预览时静音」（2026-11-29 用户要求，默认开）：只管裁剪页的预览播放器，
+            // 壁纸本身是无声的（导入时就丢了音频轨）。
+            SwitchRow(
+                title = "视频预览时静音",
+                checked = state.videoPreviewMuted,
+                onCheckedChange = { state.applyVideoPreviewMuted(it) },
             )
         }
 
@@ -1567,6 +1567,15 @@ internal fun SystemUiDetail(state: MaskUiState) {
             )
             // 「强制锁屏元素深浅模式」（2026-10-11 加）—— 主开关打开后，下面出现 6 个元素的档位下拉。
             // （2026-10-11 撤掉「通知」项：该系统版本玻璃材质下深浅两档渲染代码完全相同，切档无视觉变化。）
+        }
+        // 独立一张卡（2026-12-02 用户要求）：父开关 + 6 个子下拉混在上一张卡里看不出层级。
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(top = 12.dp),
+            insideMargin = PaddingValues(0.dp),
+        ) {
             SwitchRow(
                 title = "强制锁屏元素深浅模式",
                 summary = "开启后可分别调整",
@@ -1829,6 +1838,11 @@ internal fun rememberGlassCardModifier(
                 // 用户 2026-11-25 明确：**阴影不要抄**。`null` 就是完全不加。
                 shadow = null,
                 // 与底栏一致：卡面由 material 提供，不做折射 / 明暗。
+                //
+                // ⚠️ 2026-11-29 试过 `shading = true`（主页「当前运行」+「捐赠」两卡），
+                //    **肉眼看不到折射**：`glassEffect` 排在 `blur()` 和 material 色层**之后**，
+                //    采样到的是已经被 20dp 模糊 + 白 60%/40% 提白的图，位移等于没动。
+                //    要真看得出折射得同时换薄 material + 加大 edge.width，见文档 §17.14。
                 shading = false,
                 fallback = Modifier
                     .clip(shape)
@@ -2153,7 +2167,7 @@ private fun LinkRow(title: String, summary: String?, onClick: () -> Unit) {
 @Composable
 private fun RowScope.LinkArrow() {
     Image(
-        imageVector = MiuixIcons.ChevronForward,
+        imageVector = ChevronForwardIcon,
         contentDescription = null,
         colorFilter = ColorFilter.tint(MiuixTheme.colorScheme.onSurfaceVariantActions),
         modifier = Modifier
@@ -2250,4 +2264,275 @@ internal fun DropdownRow(
         enabled = enabled,
         backdrop = LocalPageBackdrop.current,
     )
+}
+
+// ------------------------------------------------------------------ LOGO 调整（二级，2026-12-02）
+
+/**
+ * 三个布局参数的行标题（顺序与 `LogoStore.DEFAULT_DIMEN` 一致）。
+ *
+ * 宽高**合并成「缩放」**：系统的 logo 是 ImageView 的 background，`scaleType` 管不到它
+ * ⇒ 分开填宽高必然出现拉伸；系数 + 图片自身比例才是唯一的正解。
+ * 「区域高度」已砍（2026-12-02 用户实测改不动，那是 RRO 里的 4dp 级微调）。
+ */
+private val LogoDimenEntries = listOf(
+    Triple("LOGO缩放", 0, "x"),
+    Triple("LOGO上边距", 1, "dp"),
+    Triple("更新按钮下边距", 2, "dp"),
+)
+
+/**
+ * 二级页「LOGO调整」。
+ *
+ * 两个开关各自折叠出一组子项：
+ * * 「我的设置页」→ 选择图片 + 五个 dimen（**只有这里有 dimen**，更新页是 `wrap_content`
+ *   不需要改尺寸）；
+ * * 「系统更新页」→ 只有选择图片。
+ *
+ * 所有子项右侧都带箭头（`BasicComponent` 不自带，必须显式给 `endActions`，见《07》）。
+ * 数值一律两位小数 + `dp` 单位 —— 不带单位容易被当成 px。
+ */
+@Composable
+internal fun LogoAdjustDetail(state: MaskUiState) {
+    val context = LocalContext.current
+    val haptic = rememberClickHaptic()
+    var pickWhich by remember { mutableStateOf<String?>(null) }
+    var pickMode by remember { mutableStateOf(LogoStore.LIGHT) }
+    val picker = rememberLauncherForActivityResult(ImagePick.One()) { r ->
+        val uri = ImagePick.consume(context, r).firstOrNull()
+        if (uri != null) pickWhich?.let { state.importLogo(it, pickMode, uri) }
+        pickWhich = null
+    }
+    var editIndex by remember { mutableIntStateOf(-1) }
+    var editText by remember { mutableStateOf("") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberPageScroll())
+            .padding(top = LocalTopBarHeight.current, bottom = 32.dp),
+    ) {
+        // 卡片标题（用户 2026-12-02 定：页面与功能页卡片叫「设置」，「LOGO调整」是这张卡片的标题）。
+        SmallTitle(text = "LOGO调整")
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+            insideMargin = PaddingValues(0.dp),
+        ) {
+            SwitchRow(
+                title = "我的设置页",
+                summary = null,
+                checked = state.logoSettingsOn,
+                onCheckedChange = { state.applyLogoSettingsOn(it) },
+            )
+            // ⚠️ content 必须自己包一层 `Column`：`AnimatedVisibility` 的 scope 不是
+            // `ColumnScope`，多个子项直接平铺会全部叠在 y=0（《07》里记过）。
+            AnimatedVisibility(visible = state.logoSettingsOn) {
+                Column {
+                    LogoPickRow(
+                        title = "浅色模式图片",
+                        summary = pickSummary(
+                            mine = state.logoSettingsLightReady,
+                            other = state.logoSettingsDarkReady,
+                            otherMode = LogoStore.DARK,
+                        ),
+                    ) {
+                        haptic()
+                        pickWhich = LogoStore.SETTINGS
+                        pickMode = LogoStore.LIGHT
+                        picker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    }
+                    LogoPickRow(
+                        title = "深色模式图片",
+                        summary = pickSummary(
+                            mine = state.logoSettingsDarkReady,
+                            other = state.logoSettingsLightReady,
+                            otherMode = LogoStore.LIGHT,
+                        ),
+                    ) {
+                        haptic()
+                        pickWhich = LogoStore.SETTINGS
+                        pickMode = LogoStore.DARK
+                        picker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    }
+                    LogoDimenEntries.forEach { (title, index, unit) ->
+                        LogoDimenRow(
+                            title = title,
+                            value = state.logoDimen[index],
+                            unit = unit,
+                            onClick = {
+                                haptic()
+                                editText = fmtLogoDp(state.logoDimen[index])
+                                editIndex = index
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        // 每个「父开关 + 子项」独立一张卡（2026-12-02 用户要求：混在一张卡里视觉上分不清谁是谁的子项）。
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                // 卡间距（照 LicensesDetail 的写法）—— 拆卡之后必须补，否则两张卡会贴在一起。
+                .padding(top = 12.dp),
+            insideMargin = PaddingValues(0.dp),
+        ) {
+            SwitchRow(
+                title = "系统更新页",
+                summary = null,
+                checked = state.logoUpdaterOn,
+                onCheckedChange = { state.applyLogoUpdaterOn(it) },
+            )
+            AnimatedVisibility(visible = state.logoUpdaterOn) {
+                Column {
+                    LogoPickRow(
+                        title = "浅色模式图片",
+                        summary = pickSummary(
+                            mine = state.logoUpdaterLightReady,
+                            other = state.logoUpdaterDarkReady,
+                            otherMode = LogoStore.DARK,
+                        ),
+                    ) {
+                        haptic()
+                        pickWhich = LogoStore.UPDATER
+                        pickMode = LogoStore.LIGHT
+                        picker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    }
+                    LogoPickRow(
+                        title = "深色模式图片",
+                        summary = pickSummary(
+                            mine = state.logoUpdaterDarkReady,
+                            other = state.logoUpdaterLightReady,
+                            otherMode = LogoStore.LIGHT,
+                        ),
+                    ) {
+                        haptic()
+                        pickWhich = LogoStore.UPDATER
+                        pickMode = LogoStore.DARK
+                        picker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    AppGlassDialog(
+        show = editIndex >= 0,
+        onDismissRequest = { editIndex = -1 },
+        title = LogoDimenEntries.getOrNull(editIndex)?.first,
+        summary = null,
+    ) {
+        val dismissState = LocalDismissState.current
+        Column(modifier = Modifier.fillMaxWidth()) {
+            GlassTextField(
+                value = editText,
+                onValueChange = { editText = filterLogoDp(it) },
+                // label 直接写合法区间（用户 2026-12-02 定的范围），省得再弹一次提示。
+                label = LogoStore.DIMEN_RANGES.getOrNull(editIndex)
+                    ?.let { "${fmtLogoDp(it.start)} ~ ${fmtLogoDp(it.endInclusive)}" }
+                    ?: "dp",
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            )
+            Spacer(Modifier.height(16.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                TextButtonLike(
+                    text = "取消",
+                    onClick = {
+                        editIndex = -1
+                        dismissState?.invoke()
+                    },
+                )
+                Spacer(Modifier.width(20.dp))
+                TextButtonLike(
+                    text = "确定",
+                    primary = true,
+                    onClick = {
+                        val raw = editText.toFloatOrNull()
+                        if (raw != null && editIndex in 0..2) {
+                            // 超出区间就夹到边界（静默）—— 输 999 变成 1.75 比被拒绝更符合直觉。
+                            val range = LogoStore.DIMEN_RANGES[editIndex]
+                            state.applyLogoDimen(editIndex, raw.coerceIn(range))
+                        }
+                        editIndex = -1
+                        dismissState?.invoke()
+                    },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 图片行的 summary（用户 2026-12-02 定）：
+ * * 自己选了 ⇒「已选择」
+ * * 自己没选、另一档选了 ⇒「跟随浅色模式」/「跟随深色模式」（点下去就跟随，不置灰）
+ * * 两档都没选 ⇒ `null`
+ */
+private fun pickSummary(mine: Boolean, other: Boolean, otherMode: String): String? = when {
+    mine -> "已选择"
+    other -> "跟随${if (otherMode == LogoStore.LIGHT) "浅色" else "深色"}模式"
+    else -> null
+}
+
+@Composable
+private fun LogoPickRow(title: String, summary: String?, onClick: () -> Unit) {
+    BasicComponent(
+        title = title,
+        summary = summary,
+        endActions = { LinkArrow() },
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun LogoDimenRow(title: String, value: Float, unit: String, onClick: () -> Unit) {
+    BasicComponent(
+        title = title,
+        summary = null,
+        endActions = {
+            Text(
+                text = "${fmtLogoDp(value)}$unit",
+                fontSize = MiuixTheme.textStyles.body2.fontSize,
+                color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+            )
+            LinkArrow()
+        },
+        onClick = onClick,
+    )
+}
+
+/** 两位小数（用户 2026-12-02 定：显示与弹窗统一两位）。 */
+private fun fmtLogoDp(v: Float): String = String.format(java.util.Locale.US, "%.2f", v)
+
+/** 只留数字与一个小数点，小数最多两位。 */
+private fun filterLogoDp(raw: String): String {
+    val sb = StringBuilder()
+    var dot = false
+    for (c in raw) {
+        when {
+            c.isDigit() -> sb.append(c)
+            (c == '.' || c == ',') && !dot -> {
+                sb.append('.')
+                dot = true
+            }
+        }
+    }
+    val s = sb.toString()
+    val i = s.indexOf('.')
+    return if (i >= 0 && s.length - i - 1 > 2) s.substring(0, i + 3) else s
 }

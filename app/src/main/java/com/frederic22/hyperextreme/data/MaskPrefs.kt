@@ -460,6 +460,63 @@ class MaskPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_LOCKSCREEN_BUTTON_TOP, value).commit()
     }
 
+    // ─────────────────────── LOGO 调整（2026-12-02） ───────────────────────
+
+    /**
+     * 「我的设置页」logo 替换开关，**默认关**。
+     *
+     * 开启后由 `com.android.settings` 进程里的 `LogoHook` 消费：换掉
+     * `MiuiVersionCard#mIconImageView` 的背景，并按 [logoDimen] 改四个 LayoutParams。
+     */
+    val logoSettingsOn: Boolean
+        get() = prefs.getBoolean(KEY_LOGO_SETTINGS_ON, false)
+
+    fun setLogoSettingsOn(value: Boolean) {
+        prefs.edit().putBoolean(KEY_LOGO_SETTINGS_ON, value).commit()
+    }
+
+    /** 「系统更新页」logo 替换开关，**默认关**（只在 `com.android.updater` 生效）。 */
+    val logoUpdaterOn: Boolean
+        get() = prefs.getBoolean(KEY_LOGO_UPDATER_ON, false)
+
+    fun setLogoUpdaterOn(value: Boolean) {
+        prefs.edit().putBoolean(KEY_LOGO_UPDATER_ON, value).commit()
+    }
+
+    /**
+     * 三个布局参数：**缩放 / 上边距 / 按钮下边距**（2026-12-02 第三版，区域高度已砍）。
+     *
+     * 兼容前两版：
+     * * 4 个（缩放,上边距,区域高,按钮底）⇒ 丢掉区域高；
+     * * 5 个（宽,高,上边距,区域高,按钮底）⇒ 宽 ÷ 280 折成系数。
+     *
+     * 存成一个字符串而不是多个键：渲染侧读的是**系统属性**（`LogoFlag`），
+     * 一次 setprop 推一组，多个键会拆成多次写入、出现半新半旧。
+     */
+    val logoDimen: FloatArray
+        get() {
+            val raw = prefs.getString(KEY_LOGO_DIMEN, null) ?: return LogoStore.DEFAULT_DIMEN
+            val parts = raw.split(',')
+            val nums = FloatArray(parts.size)
+            for (i in parts.indices) {
+                nums[i] = parts[i].trim().toFloatOrNull() ?: return LogoStore.DEFAULT_DIMEN
+            }
+            return when (parts.size) {
+                3 -> nums
+                4 -> floatArrayOf(nums[0], nums[1], nums[3])
+                5 -> floatArrayOf(nums[0] / LogoStore.BASE_WIDTH_DP, nums[2], nums[4])
+                else -> LogoStore.DEFAULT_DIMEN
+            }
+        }
+
+    fun setLogoDimen(values: FloatArray) {
+        if (values.size != 3) return
+        prefs.edit().putString(KEY_LOGO_DIMEN, values.joinToString(",") { fmt(it) }).commit()
+    }
+
+    /** 显示 / 存盘统一两位小数（去掉浮点尾巴）。 */
+    private fun fmt(v: Float): String = String.format(java.util.Locale.US, "%.2f", v)
+
     /**
      * 「强制锁屏元素深浅模式」主开关（2026-10-11 加，**默认关**）。
      *
@@ -574,6 +631,16 @@ class MaskPrefs(context: Context) {
      */
     val imagePickMode: Int
         get() = prefs.getInt(KEY_IMAGE_PICK_MODE, IMAGE_PICK_PHOTO).coerceIn(0, 1)
+
+    /**
+     * 「视频预览时静音」（2026-11-29，**默认开**）。
+     *
+     * 只作用于视频裁剪页（`VideoTrimActivity`）的预览 `MediaPlayer` —— 光栅壁纸本身
+     * 永远是无声的（`RasterStore.cutToMp4` 只留视频轨，音频在导入时就丢掉了）。
+     * 默认开是因为突然从手机里冒出一段声音会吓到人（用户 2026-11-29 原话）。
+     */
+    val videoPreviewMuted: Boolean
+        get() = prefs.getBoolean(KEY_VIDEO_PREVIEW_MUTED, true)
 
     /**
      * 「自定义主页背景」的版本戳（2026-11-25，**0 = 没选**）。
@@ -969,6 +1036,11 @@ class MaskPrefs(context: Context) {
         prefs.edit().putInt(KEY_IMAGE_PICK_MODE, value.coerceIn(0, 1)).commit()
     }
 
+    /** 「视频预览时静音」（2026-11-29）：只给裁剪页的预览播放器用。 */
+    fun setVideoPreviewMuted(on: Boolean) {
+        prefs.edit().putBoolean(KEY_VIDEO_PREVIEW_MUTED, on).commit()
+    }
+
     fun setHomeBgCustom(stamp: Long) {
         prefs.edit().putLong(KEY_HOME_BG_CUSTOM, stamp).commit()
     }
@@ -1176,7 +1248,12 @@ class MaskPrefs(context: Context) {
         const val KEY_AUTO_SCREEN_FLASH = "auto_screen_flash"
         /** 「使自定义锁屏按钮显示在上层」—— 作用到 `com.android.systemui` 的开关之一。 */
         const val KEY_LOCKSCREEN_BUTTON_TOP = "lockscreen_button_on_top"
-        /** 「强制锁屏元素深浅模式」—— 主开关 + 7 个元素各自的档位（0=保持系统判定/1=浅色/2=深色）。 */
+        /** 「LOGO 调整」：我的设置页开关（2026-12-02，默认关）。 */
+        const val KEY_LOGO_SETTINGS_ON = "logo_settings_on"
+        /** 「LOGO 调整」：系统更新页开关（2026-12-02，默认关）。 */
+        const val KEY_LOGO_UPDATER_ON = "logo_updater_on"
+        /** 「LOGO 调整」：五个 dimen，逗号分隔（宽,高,上边距,区域高,按钮下边距）。 */
+        const val KEY_LOGO_DIMEN = "logo_dimen"        /** 「强制锁屏元素深浅模式」—— 主开关 + 7 个元素各自的档位（0=保持系统判定/1=浅色/2=深色）。 */
         const val KEY_FORCE_TONE_MODE = "force_tone_mode"
         const val KEY_FORCE_TONE_STATUS_BAR = "force_tone_status_bar"
         const val KEY_FORCE_TONE_CLOCK = "force_tone_clock"
@@ -1211,6 +1288,9 @@ class MaskPrefs(context: Context) {
         /** 「图片选择调用方式」：0 = 相册组件（默认）/ 1 = 文件管理组件。 */
         const val KEY_IMAGE_PICK_MODE = "image_pick_mode"
         const val IMAGE_PICK_PHOTO = 0
+
+        /** 「视频预览时静音」（2026-11-29）：裁剪页预览播放器不发声，默认开。 */
+        const val KEY_VIDEO_PREVIEW_MUTED = "video_preview_muted"
         const val IMAGE_PICK_FILE = 1
         /** 「自定义主页背景」的版本戳（2026-11-25）：0 = 没选，否则是选图时刻。 */
         const val KEY_HOME_BG_CUSTOM = "home_bg_custom"

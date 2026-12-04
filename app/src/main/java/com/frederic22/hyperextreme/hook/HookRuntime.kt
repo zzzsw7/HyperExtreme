@@ -364,9 +364,6 @@ internal object HookRuntime {
      */
     private var remotePreferences: android.content.SharedPreferences? = null
 
-    /** 兜底通道：把模块 `shared_prefs/<name>.xml` 原文读回来（[XposedInterface.openRemoteFile]）。 */
-    private var remotePreferencesText: (() -> String?)? = null
-
     fun bindRemotePreferences(preferences: android.content.SharedPreferences?) {
         remotePreferences = preferences
     }
@@ -424,12 +421,12 @@ internal object HookRuntime {
     private val remoteTextLock = Any()
 
     /**
-     * 读「解除景深遮挡限制」—— 远程偏好优先，读不到再**直接读 prefs 文件**（两条都不需要 Context）。
+     * 读「解除景深遮挡限制」—— 只走 `getRemotePreferences`（不需要 Context）。
      *
-     * 为什么要两条：`getRemotePreferences` 是框架通道，但**绑定时机**很关键
-     * （HyperChanger 是在 `onPackageReady` 里现取的，我们一开始放在 `onModuleLoaded`，
-     * 一旦那时拿到的是 null，SystemUI 里又没有可靠的 Context 兜底 ⇒ 整个功能静默失效）。
-     * 文件那条用 `openRemoteFile("shared_prefs/<name>.xml")`，不依赖 SharedPreferences 实现。
+     * ⚠ 2026-11-28 删掉了原来的第二条通道「读 `shared_prefs/mask_swap.xml` 原文」：
+     * libxposed 的 `openRemoteFile(name)` 只接受**共享数据目录下的纯文件名**（不得含路径分隔符），
+     * 我们传的 `shared_prefs/xxx.xml` 每次都被框架判 `Invalid path` 抛 RemoteException ——
+     * 那条路从未读到过内容，却在 SystemUI 里持续刷 `JavaBinder` 的 E 日志。
      */
     fun occlusionRemovedRemote(): Boolean {
         // 两条通道**取或**：任一条说"开着"就算开着。某条通道读不到/过期只会返回 false，
@@ -445,11 +442,10 @@ internal object HookRuntime {
     }
 
     /**
-     * 通用远程偏好读取（**int**）：框架通道优先，读不到再读 prefs 文件原文；都没有返回 null。
+     * 通用远程偏好读取（**int**）：只走 `getRemotePreferences`，读不到返回 null。
      *
-     * 与 [occlusionRemovedRemote] 同一套两条通道。给「强制锁屏元素深浅模式」当
-     * "hook 点拿不到 Context 时"的兜底 —— 那条链的主通道是 provider（见 `LockScreenTone`），
-     * 这里只是免得某个覆盖点在极端情况下静默失效。
+     * 给「强制锁屏元素深浅模式」当"hook 点拿不到 Context 时"的兜底 —— 那条链的主通道是
+     * provider（见 `LockScreenTone`），这里只是免得某个覆盖点在极端情况下静默失效。
      */
     fun remoteInt(key: String): Int? {
         remotePreferences?.let { prefs ->
@@ -461,12 +457,12 @@ internal object HookRuntime {
         return Regex("name=\"$key\"\\s+value=\"(-?\\d+)\"").find(xml)?.groupValues?.get(1)?.toIntOrNull()
     }
 
-    /** 通用远程偏好读取（**boolean**）。
+    /** 通用远程偏好读取（**boolean**），只走 `getRemotePreferences`。
      *
-     * ⚠ 2026-10-21 修正：改成 **prefs 文件原文优先**。原因：`getRemotePreferences` 是框架缓存，
-     * App 刚改完开关它仍可能返回旧值（实测：开关已 true，miwallpaper 侧仍读到 false，
-     * 「视差效果覆盖桌面」完全不生效）。文件原文是实时的，框架通道只作兜底。
-     * 300ms 缓存：`updateKeyguardWallpaperRatio` 这类每帧调用不会反复读文件，
+     * ⚠ 2026-11-28：原来那条「prefs 文件原文优先」已删 —— 框架 `openRemoteFile` 的入参不接受
+     * `shared_prefs/` 前缀，每次调用都被判 `Invalid path`。剩下这条是框架缓存，App 刚改完开关
+     * 时可能仍读到旧值；**需要实时的场景一律走系统属性**（`debug.*`）。
+     * 300ms 缓存：`updateKeyguardWallpaperRatio` 这类每帧调用不会反复读，
      * 开关切换最多 300ms 后生效（用户无感）。
      */
     fun remoteBoolean(key: String): Boolean? {

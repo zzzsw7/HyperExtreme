@@ -1447,7 +1447,14 @@ internal object ParallaxBg {
             reconcileContentVisibility("状态应用")
             applyImageAsync(context, view, config.revision)
             syncParallax(context)
-            ensureSensor(context)
+            sensorDesired = true
+            hookForegroundGate()
+            // 在别的 app 里开启/回到前台（2026-12-01）：先不注册，回桌面或锁屏时闸门会把它拉起来。
+            if (ForegroundGate.zone == ForegroundGate.APP) {
+                HookRuntime.log("视差 启动即暂停（前台=APP）—— 层已挂，传感器等回桌面再起")
+            } else {
+                ensureSensor(context)
+            }
             // 玻璃包含实验：系统启动时视差可能还没开（闸门拒翻），现在真跑起来了 → 补翻一遍。
             retryDeniedContainBelow()
             // 视图重建（SystemUI 重启 / 配置变化）后把系统当前的连续模糊比例补上，别丢状态。
@@ -1459,6 +1466,7 @@ internal object ParallaxBg {
         } else {
             removeBackdrop(context)
             resetSubjectShift(context)
+            sensorDesired = false
             stopSensor()
             if (lastShownLogged != false) {
                 lastShownLogged = false
@@ -1731,6 +1739,14 @@ internal object ParallaxBg {
     @Volatile
     private var powerManager: PowerManager? = null
 
+    /** 功能是否处于启用态（前台闸门恢复前先看这个：功能关着就不许把传感器注册回来）。 */
+    @Volatile
+    private var sensorDesired = false
+
+    /** 闸门订阅是否已装（`addListener` 同一 lambda 注册两次会回调两次）。 */
+    @Volatile
+    private var gateHooked = false
+
     /** 低通后的输出倾角（-1..1；已扣除自动零位；X=左右、Y=前后）。 */
     @Volatile
     private var tiltX = 0f
@@ -1813,7 +1829,7 @@ internal object ParallaxBg {
      * 这里再叠一层一阶低通（[onGravity]）负责"停止倾斜后柔和回正"的手感。
      * 陀螺单独注册（[onGyro]）只为补"绕重力轴转动"这一个重力测不到的自由度；注册失败不致命。
      */
-    private fun ensureSensor(context: Context) {
+    private fun ensureSensor(context: Context, reset: Boolean = true) {
         if (sensorListener != null) return
         synchronized(this) {
             if (sensorListener != null) return
@@ -1860,19 +1876,23 @@ internal object ParallaxBg {
             sensorManager = mgr
             sensorListener = listener
             powerManager = app.getSystemService(Context.POWER_SERVICE) as? PowerManager
-            baseX = Float.NaN
-            baseY = Float.NaN
-            tiltX = 0f
-            tiltY = 0f
-            yawTilt = 0f
-            unrollAcc = 0f
-            yawRateSmoothed = 0f
-            yawRateAbs = 0f
-            lastGyroAt = 0L
-            gravSeen = false
-            topSince = 0L
-            homingByTop = false
-            resetStillTracking()
+            // `reset=false` 专供前台闸门恢复用（2026-12-01）：重新注册但**不重置姿态**，
+            // 冻结期间转过的角度保持连续，回桌面不会从正中重新对齐。
+            if (reset) {
+                baseX = Float.NaN
+                baseY = Float.NaN
+                tiltX = 0f
+                tiltY = 0f
+                yawTilt = 0f
+                unrollAcc = 0f
+                yawRateSmoothed = 0f
+                yawRateAbs = 0f
+                lastGyroAt = 0L
+                gravSeen = false
+                topSince = 0L
+                homingByTop = false
+                resetStillTracking()
+            }
             HookRuntime.log(
                 "视差壁纸效果：传感器已接入（TYPE_GRAVITY" +
                     (if (gyroOk) "＋TYPE_GYROSCOPE（绕长边）" else "") +
@@ -1906,6 +1926,53 @@ internal object ParallaxBg {
         topSince = 0L
         homingByTop = false
         resetStillTracking()
+    }
+
+    // ───────────────────────── 前台闸门（2026-12-01） ─────────────────────────
+
+    /** 订阅 [ForegroundGate]（幂等）。视差是 60Hz×2 个传感器，是四条链里最费的一条。 */
+    private fun hookForegroundGate() {
+        if (gateHooked) return
+        gateHooked = true
+        ForegroundGate.addListener { zone -> runCatching { onForegroundZone(zone) } }
+    }
+
+    private fun onForegroundZone(zone: Int) {
+        if (zone == ForegroundGate.APP) {
+            pauseSensor("前台=APP")
+        } else if (sensorDesired) {
+            val ctx = HookRuntime.appContext() ?: return
+            resumeSensor(ctx, "前台=$zone")
+        }
+    }
+
+    /**
+     * 前台闸门暂停：只摘传感器，**不动任何姿态基准**。
+     *
+     * 不能复用 [stopSensor] —— 那个是"关闭功能"的语义，会把 tilt / 基准全部归零，
+     * 恢复时画面会从正中重新对齐（会甩一下）。层与位移全部保留。
+     */
+    private fun pauseSensor(why: String) {
+        synchronized(this) {
+            if (sensorListener == null) return
+            val mgr = sensorManager
+            val listener = sensorListener
+            if (mgr != null && listener != null) runCatching { mgr.unregisterListener(listener) }
+            sensorListener = null
+        }
+        HookRuntime.log("视差 暂停驱动（$why）—— 层保留，传感器已摘")
+    }
+
+    /** 恢复（`reset = false` ⇒ 姿态连续）。 */
+    private fun resumeSensor(context: Context, why: String) {
+        if (sensorListener != null) return
+        if (!sensorDesired) return
+        if (!ForegroundGate.screenOn()) {
+            HookRuntime.log("视差 恢复驱动跳过（灭屏）")
+            return
+        }
+        ensureSensor(context, reset = false)
+        HookRuntime.log("视差 恢复驱动（$why）")
     }
 
     /** 清空"静止"判定窗口并取消归位动画（重开传感器 / 关闭时用）。 */

@@ -4,12 +4,8 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.view.View
 import androidx.activity.ComponentActivity
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
@@ -24,14 +20,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBarsIgnoringVisibility
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -41,7 +33,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
@@ -51,15 +42,16 @@ import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.frederic22.hyperextreme.ui.icons.ChevronBackwardIcon
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TopAppBarDefaults
 import top.yukonga.miuix.kmp.blur.Backdrop
 import top.yukonga.miuix.kmp.glass.GlassIconButton
-import top.yukonga.miuix.kmp.glass.GlassMotion
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.ChevronBackward
+import top.yukonga.miuix.kmp.material.GlassDefaults
+import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
+import top.yukonga.miuix.kmp.material.GlassMaterials
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
@@ -99,6 +91,9 @@ private val BUTTON_GLASS_FILL = Color.White.copy(alpha = 0.18f)
 /** 卡片底 → 底部按钮顶：**恒定 32dp**（2026-11-27 用户要求，不随屏高变化）。 */
 private val CARD_ACTION_GAP = 32.dp
 
+/** 视频裁剪页的间距：24dp（2026-11-29 用户定，预览条离卡片比标准按钮近一档）。 */
+internal val TRIM_ACTION_GAP = 24.dp
+
 /**
  * 「大预览 + 两个顶栏圆钮 + 底部动作」的整页骨架（2026-11-27）。
  *
@@ -136,6 +131,8 @@ internal fun PreviewCardScaffold(
     onBack: () -> Unit,
     onConfirm: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 卡片底 → action 区顶的间距。默认 [CARD_ACTION_GAP]，视频裁剪页传 [TRIM_ACTION_GAP]。 */
+    actionGap: Dp = CARD_ACTION_GAP,
     /** 底部按钮区（居中）。放在 `cardContent` 之前，让尾随 lambda 归卡片内容。 */
     actions: @Composable () -> Unit,
     /** 卡片里的内容。**已被裁到圆角**，直接铺满即可。 */
@@ -205,7 +202,7 @@ internal fun PreviewCardScaffold(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .offset(y = cardTop + cardH + CARD_ACTION_GAP)
+                    .offset(y = cardTop + cardH + actionGap)
                     .fillMaxWidth(),
                 contentAlignment = Alignment.Center,
             ) {
@@ -233,9 +230,13 @@ internal fun PreviewCardScaffold(
         ) {
             GlassIconButtonWithFeedback(onClick = onBack, fill = BUTTON_GLASS_FILL) {
                 Icon(
-                    imageVector = MiuixIcons.ChevronBackward,
+                    imageVector = ChevronBackwardIcon,
                     contentDescription = "返回",
                     tint = Color.White,
+                    // **光学居中**（用户 2026-11-29）：箭头是三角形结构，数学居中时视觉重心
+                    // 会偏右、看着"往右坠"⇒ 往左挪一点才和圆形玻璃钮同心。偏移量固定 1dp
+                    //（用户 2026-11-29 改：按图标宽度的 1/6 会随图标尺寸漂，固定值更好控）。
+                    modifier = Modifier.graphicsLayer { translationX = -1.dp.toPx() },
                 )
             }
             Spacer(Modifier.weight(1f))
@@ -282,13 +283,17 @@ private fun setStatusBarVisible(view: View, visible: Boolean) {
 // ------------------------------------------------------------------ 顶栏零件
 
 /**
- * 顶栏玻璃圆钮 + **按压反馈**（2026-11-27 从 `MaskSwapScreen` 提上来，两处共用一份）。
+ * 顶栏玻璃圆钮（miuix `GlassIconButton`）+ 统一点击振动。
  *
- * ⚠️ miuix `0.9.5-rc01` 的 `GlassIconButton` 漏传 `interactionSource` ⇒ 自带按压反馈不生效。
- * 这里在外层 `pointerInput` **只观察**（`requireUnconsumed = false`，不消费，内层 clickable 照常触发），
- * 按下时叠一块圆形色块。**上游修好后删掉这一层**，判据见 `MaskSwapScreen` 里那段注释。
+ * 历史：miuix `0.9.5-rc01` 的 `GlassIconButton` 漏把 `interactionSource` 传给 `GlassButtonSurface`，
+ * 自带按压反馈不生效 —— 当时在本函数里加了「外层 `pointerInput` 观察 + 叠圆形色块」的临时补丁。
+ * **0.9.5-rc03 已上游修复（82736322）**，观察层与色块已删除，只剩两件本函数本来就该干的事：
+ * ① `onClick` 里补 `rememberClickHaptic()`（miuix 不带振动）；
+ * ② `forceDark` 的 style/material/stroke 三件套。
  *
  * @param backdrop 玻璃采样源；null 时走 miuix 默认（`LocalGlassHeaderContext` / 半透明底）。
+ * @param forceDark `true` = **固定深色玻璃**（不跟主题）：裁剪页的背景永远是视频画面，
+ *   暗底 + 亮边 + 白图标在任何画面上都稳。默认 `false`，其它页一行都不受影响。
  */
 @Composable
 internal fun GlassIconButtonWithFeedback(
@@ -300,52 +305,41 @@ internal fun GlassIconButtonWithFeedback(
      * 没 backdrop 才走 `.background(fill.copy(alpha = fill.alpha * opacity))`。
      */
     fill: Color = GlassTopAppBarDefaults.buttonFill(),
+    forceDark: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val haptic = rememberClickHaptic()
-    val overlay = GlassTopAppBarDefaults.buttonPressedOverlay()
-    var pressed by remember { mutableStateOf(false) }
-    // 渐变而不是硬切（与 `GlassButtonSurface` 同一条曲线）。
-    val overlayAlpha by animateFloatAsState(
-        targetValue = if (pressed) 1f else 0f,
-        animationSpec = if (pressed) GlassMotion.pressDown() else GlassMotion.pressUp(),
-        label = "glassIconButtonPressedOverlay",
-    )
-    Box(
-        modifier = Modifier
-            .size(GlassTopAppBarDefaults.ButtonSize)
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    pressed = true
-                    try {
-                        waitForUpOrCancellation()
-                    } finally {
-                        pressed = false
-                    }
-                }
-            },
-    ) {
-        GlassIconButton(
-            onClick = { haptic(); onClick() },
-            backdrop = backdrop,
-            fill = fill,
-        ) { content() }
-        // 常驻这一层、只动 alpha —— 硬 `if (pressed)` 会瞬间出现/消失。
-        Box(
-            modifier = Modifier
-                .matchParentSize()
-                .graphicsLayer { alpha = overlayAlpha }
-                .clip(CircleShape)
-                .background(overlay),
+    // 深浅是**三个独立入口**（`shading = false` 时 style 只影响模糊/几何，色层得靠 material）：
+    //   style   → 模糊半径 / 边缘宽度等几何
+    //   material→ 真正的色调层（深色版是暗底）
+    //   stroke  → 边缘高光的深浅（粗细档位保持顶栏那套 Small）
+    val btnStyle = if (forceDark) GlassDefaults.style(isDark = true) else GlassDefaults.Style
+    val btnMaterial = if (forceDark) GlassMaterials.puredThinGlass(true) else null
+    val btnStroke = if (forceDark) {
+        GlassEdgeStrokes.forTheme(
+            isDark = true,
+            light = GlassEdgeStrokes.SmallLight,
+            dark = GlassEdgeStrokes.SmallDark,
         )
+    } else {
+        GlassTopAppBarDefaults.buttonStroke()
     }
+    // 按压反馈由 rc03 的 `GlassIconButton` 内部 `MiuixIndication` 提供（颜色 / 曲线同源，
+    // 区别只是它画在图标**下面**、我们原来的色块画在图标上面）。
+    GlassIconButton(
+        onClick = { haptic(); onClick() },
+        backdrop = backdrop,
+        fill = fill,
+        style = btnStyle,
+        material = btnMaterial,
+        stroke = btnStroke,
+    ) { content() }
 }
 
 /**
  * 浮页那颗自绘 ✓（`RasterGroupSheet.SheetActionIcon` 的同一条路径）。
  *
- * 不用图标库：`MiuixIcons` 里那对 ✕ / ✓ 的笔画粗细差一截，用户 2026-11-03 明确要求自绘。
+ * 不用图标库：miuix 图标库里那对 ✕ / ✓ 的笔画粗细差一截，用户 2026-11-03 明确要求自绘。
  * 图形占 60% 画布（原来 40% 比顶栏图标小一圈）。
  */
 @Composable

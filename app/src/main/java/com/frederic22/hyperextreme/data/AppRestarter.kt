@@ -37,6 +37,17 @@ const val MiuiWallpaperPackageName = "com.miui.miwallpaper"
  */
 const val AicrPackageName = "com.xiaomi.aicr"
 
+/**
+ * 设置（`com.android.settings`）—— 2026-12-02 起第六个作用域，只服务「LOGO 调整」。
+ *
+ * ⚠️ 它的**界面跑在 `:remote` 子进程**（LSPosed 日志实测），`pidof com.android.settings`
+ * 只匹配主进程 ⇒ 重启必须走 `am force-stop`（见 [AppRestarter] 的 force-stop 分支）。
+ */
+const val SettingsPackageName = "com.android.settings"
+
+/** 系统更新（`com.android.updater`）—— 2026-12-02 起第七个作用域，同上。 */
+const val UpdaterPackageName = "com.android.updater"
+
 /** 一个可重启的目标：界面上的显示名 + 包名。 */
 data class RestartTarget(val label: String, val packageName: String)
 
@@ -47,6 +58,10 @@ val RestartTargets = listOf(
     RestartTarget("系统桌面", MiuiHomePackageName),
     RestartTarget("壁纸", MiuiWallpaperPackageName),
     RestartTarget("小米澎湃 AI 引擎", AicrPackageName),
+    // 「LOGO 调整」的两个目标（2026-12-02）。必须能重启 —— 第一次开开关时 hook 才装得进去，
+    // 不重启就得等系统自己回收进程。
+    RestartTarget("设置", SettingsPackageName),
+    RestartTarget("系统更新", UpdaterPackageName),
 )
 
 /**
@@ -103,6 +118,13 @@ object AppRestarter {
         // `pidof` 按主名只能匹配到一个；而插件服务恰恰跑在 `:coreService` 里 —— 只杀主进程
         // 等于没重启（2026-11-05 新增作用域时发现）。用 `am force-stop` 全杀。
         if (target == AicrPackageName) return restartAicr()
+        // 设置 / 系统更新的**界面都在子进程**（settings 是 `:remote`，updater 也有一串）
+        // ⇒ `pidof` 按主名只匹配主进程，通用脚本会留下真正加载界面的那个（= 重启了但没变）。
+        // 这两个包用 `am force-stop` 结束整个进程组（2026-12-02 加）。
+        if (target == SettingsPackageName || target == UpdaterPackageName) {
+            val r = RootShell.run("am force-stop $target")
+            return if (r.ok) Result(true) else Result(false, "force-stop 失败")
+        }
         // 连子进程一起处理：aod 有两个进程名 —— 主进程 `com.miui.aod` 和编辑器子进程
         // `com.miui.aod:keyguardeditor`。用户开着锁屏编辑器时往往只有子进程在，
         // 只查主进程名会漏（真机反馈过）。对 SystemUI 来说第二个名字匹配不到，无害。

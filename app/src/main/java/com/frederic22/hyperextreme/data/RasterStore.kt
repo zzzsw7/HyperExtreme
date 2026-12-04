@@ -4,14 +4,93 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.RectF
 import android.graphics.BitmapFactory
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.media.MediaMuxer
 import android.net.Uri
 import android.util.Log
+import android.view.WindowManager
+import com.frederic22.hyperextreme.spatial.SpatialCrop
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+
+/** 视频文件名前缀；实际名形如 `vid_<时间戳>.mp4`（带戳是为了换视频时旧的一套还能留着回滚）。 */
+private const val VIDEO_PREFIX = "vid_"
+
+/** 景深数据后缀，拼在视频主名之后：`vid_<ts>.depth.mp4`。 */
+internal const val DEPTH_SUFFIX = ".depth.mp4"
+
+/** 视频封面后缀：`vid_<ts>.cover.jpg`（卡片用，短边 540）。 */
+internal const val COVER_SUFFIX = ".cover.jpg"
+
+/**
+ * 视频封面的**大图版**：`vid_<ts>.cover_hi.jpg`（2026-11-30）。
+ *
+ * 卡片那份只有 540 短边，而主页「背景同步应用状态」要铺满 1200×2670 —— 540 放大 2.2 倍
+ * 会明显发糊。视频组只有一张封面（不像图片组有十几张），另存一份原尺寸的 JPEG 代价很小。
+ * 图片组不需要它：那种组的 [RasterGroup.coverFile] 直接就是原图。
+ */
+internal const val COVER_HI_SUFFIX = ".cover_hi.jpg"
+
+/**
+ * 灰度 alpha 视频后缀：`vid_<ts>.alpha.mp4`（2026-11-28）。
+ *
+ * 由 `DepthVideoTranscoder` 从 `<video>.depth.mp4` 的 `gpmd` 轨转出来：
+ * 原分辨率、h264 灰度，渲染时当第二路纹理直接喂 shader。
+ */
+internal const val ALPHA_SUFFIX = ".alpha.mp4"
+
+/**
+ * 播放用的「全关键帧视频」文件，**App 进程与 Provider 共用一个口径**。
+ *
+ * 2026-11-29 起裁剪直出全 I 帧（不再另存 kf 副本）⇒ 没有 `.kf.mp4` 时主视频本身就是
+ * 播放源；旧数据（先普通 GOP、后转 kf）仍然优先用副本。
+ *
+ * ⚠️ `MaskProvider` 的 `kf` 端点必须跟这里一致：渲染器只有在 `kf` 拿到 fd 之后才会去
+ * 请求 `kfidx`（见 `RasterRenderer.startVideo`）。若 Provider 对直出文件回 404，
+ * 渲染器会连带跳过索引、退到 seek 路径 —— 白白丢掉「全 I 帧直读」的全部收益。
+ */
+internal fun kfOrMain(dir: File, video: String): File {
+    val kf = File(dir, video.substringBeforeLast('.') + KF_SUFFIX)
+    return if (kf.isFile) kf else File(dir, video)
+}
+
+/**
+ * **全关键帧**播放用副本的 suffix：`vid_<ts>.kf.mp4`（2026-11-29）。
+ *
+ * ⚠️ 2026-11-29 起裁剪**直出全 I 帧**（`VideoCropTranscoder` 把 `I_FRAME_INTERVAL` 设为 0）
+ * ⇒ 新导入的视频**没有这份副本**，主视频就是播放源（见 [RasterGroup.keyframeFileOf]）。
+ * 这个副本只剩两条用途：① 兼容旧数据；② 主视频是普通 GOP 且还没有副本时，由
+ * `KeyframeTranscoder` 转一份出来（HEVC、每帧都是关键帧）。
+ * 渲染器优先打开它 —— 倒放要逐帧后退，GOP=30 时每步要解 15 帧（约 75ms），
+ * 只有全关键帧才能让正放倒放同一个手感。
+ */
+internal const val KF_SUFFIX = ".kf.mp4"
+
+/** 全关键帧版本的**样本索引**：`vid_<ts>.kf.idx`（见 `KeyframeTranscoder.writeIndex`）。 */
+internal const val KF_IDX_SUFFIX = ".kf.idx"
+
+/** alpha 的样本索引：`vid_<ts>.alpha.idx`。 */
+internal const val ALPHA_IDX_SUFFIX = ".alpha.idx"
+
+/**
+ * 视频时长硬顶：**6 秒**。
+ *
+ * 三方一致 —— vivo `AIGCConstants.NUMBER_6000`、小米 `duration > 6000 → DurationCrop`、
+ * 我们这里同一个数。超出部分直接截掉（容器级截取，不重编码）。
+ */
+internal const val MAX_VIDEO_MS = 6_000L
+
+/** 视频时长下限：**1 秒**（vivo 选择器 `setMinDuration(1000)`，小于 1s 不收）。 */
+internal const val MIN_VIDEO_MS = 1_000L
 
 /**
  * 一个「光栅组」= 一组按顺序排列的图。**封面 = 归位点那张**（2026-11-13 改）。
@@ -28,6 +107,29 @@ internal data class RasterGroup(
     val items: List<String>,
     val createdAt: Long,
     val mirror: Boolean = true,
+    /**
+     * 视频本体文件名（组目录内，形如 `vid_<ts>.mp4`）；`null` = 纯图片组。
+     *
+     * **总是一组三件套**，名字从它派生（见 [depthFileOf] / [coverFileOf]）：
+     *
+     * ```
+     * vid_1753…​.mp4          视频本体（容器级截到 6s）
+     * vid_1753….depth.mp4    景深数据（video_segment 产物）
+     * vid_1753….cover.jpg    首帧封面（视频卡显示用）
+     * ```
+     *
+     * 为什么带时间戳而不是固定名：换视频时**不能立刻删旧的一套** —— 用户可能点 ✕ 取消，
+     * 那就得回到原视频。旧文件留到 ✔ 保存时才清理（见 `RasterGroupSheet.finish`）。
+     */
+    val video: String? = null,
+    /** 景深数据是否存在（= 渲染走景深 shader）。以文件实际存在为准，见 [load]。 */
+    val videoDepth: Boolean = false,
+    /**
+     * 视频**实际时长**（毫秒，已按 [MAX_VIDEO_MS] 截过）。
+     *
+     * 二级页状态胶囊用它算「视频 6s」（向上取整）。0 = 旧组没记过 —— 那时界面只显示「视频」。
+     */
+    val videoDurationMs: Long = 0L,
 ) {
     /**
      * 归位点在 `items` 里的下标 —— 与 `RasterGlCore.midOf` / `baseOf` **同一口径**。
@@ -38,8 +140,34 @@ internal data class RasterGroup(
         get() = if (!mirror && items.size >= 3) items.size / 2 else 0
 
     /** 封面 = 归位点那张（关镜像时是中点）；空组返回 null。 */
+    /**
+     * 这组的**卡片封面**。
+     *
+     * 图片组取当前那张图；**视频组的 `items` 是空的**（视频单独存在 [video] 里），
+     * 这时取导入时抽的首帧 `vid_*.cover.jpg`（2026-11-30 补）。
+     *
+     * ⚠️ 补这条之前，主页「背景同步应用状态」拿视频光栅永远拿到 null ⇒ 回落 `home_sample`：
+     * 图片光栅应用后主页能显示壁纸，视频光栅应用后却显示示例图（用户 2026-11-30 报的缺口）。
+     */
     val coverFile: File?
-        get() = items.getOrNull(baseIndex)?.let { File(dir, it) }
+        get() {
+            items.getOrNull(baseIndex)?.let { return File(dir, it) }
+            return coverFileOf(video)?.takeIf { it.isFile }
+        }
+
+    /**
+     * **主页背景**用的封面（2026-11-30）。
+     *
+     * 图片组 = 原图（本来就远超 2400 短边）；视频组 = `.cover_hi.jpg`（原尺寸 JPEG），
+     * 退回卡片那份。`HomeCover` 必须用这个 —— 用 [coverFile] 会让视频组的主页背景
+     * 从 540 放大 2.2 倍，明显发糊。
+     */
+    val homeCoverFile: File?
+        get() {
+            items.getOrNull(baseIndex)?.let { return File(dir, it) }
+            return coverHiFileOf(video)?.takeIf { it.isFile }
+                ?: coverFileOf(video)?.takeIf { it.isFile }
+        }
 
     fun fileOf(name: String): File = File(dir, name)
 
@@ -50,6 +178,58 @@ internal data class RasterGroup(
      * 贴上去，存灰度等于每次渲染都要再合成一遍。
      */
     fun subjectFileOf(name: String): File = File(dir, "$name.subject.png")
+
+    /** 视频本体；没视频或文件被别人删了都返回 null。 */
+    val videoFile: File?
+        get() = video?.let { File(dir, it) }?.takeIf { it.isFile }
+
+    /** 有视频（且文件还在）。 */
+    val hasVideo: Boolean get() = videoFile != null
+
+    /** 景深数据文件（`<video>.depth.mp4`）；没有视频时返回 null。 */
+    fun depthFileOf(video: String? = this.video): File? =
+        video?.let { File(dir, it.substringBeforeLast('.') + DEPTH_SUFFIX) }
+
+    /** 视频首帧封面（`<video>.cover.jpg`，卡片用）。 */
+    fun coverFileOf(video: String? = this.video): File? =
+        video?.let { File(dir, it.substringBeforeLast('.') + COVER_SUFFIX) }
+
+    /** 视频封面的**大图版**（`<video>.cover_hi.jpg`，主页背景用）。 */
+    fun coverHiFileOf(video: String? = this.video): File? =
+        video?.let { File(dir, it.substringBeforeLast('.') + COVER_HI_SUFFIX) }
+
+    /** 灰度 alpha 视频（`<video>.alpha.mp4`）；不存在 = 还没转码。 */
+    fun alphaFileOf(video: String? = this.video): File? =
+        video?.let { File(dir, it.substringBeforeLast('.') + ALPHA_SUFFIX) }
+
+    /** alpha 的样本索引（`<video>.alpha.idx`）。 */
+    fun alphaIndexFileOf(video: String? = this.video): File? =
+        video?.let { File(dir, it.substringBeforeLast('.') + ALPHA_IDX_SUFFIX) }
+
+    /**
+     * 播放用的「全关键帧视频」。
+     *
+     * 2026-11-29 起裁剪**直出全 I 帧**（不再另存一份 kf 副本）⇒ 没有 `.kf.mp4` 时
+     * **主视频本身就是播放源**。旧数据（先出普通 GOP、再由 `KeyframeTranscoder` 转 kf）
+     * 仍然优先用 `.kf.mp4`，两条路并存，已导入的视频不用重新导。
+     * 口径与 Provider 的 `kf` 端点统一在 [kfOrMain]。
+     */
+    fun keyframeFileOf(video: String? = this.video): File? =
+        video?.let { kfOrMain(dir, it) }
+
+    /** 转码好的 alpha 是否已就绪（渲染链用这个判断，不信任何内存布尔）。 */
+    val hasAlphaVideo: Boolean
+        get() = alphaFileOf()?.isFile == true
+
+    /**
+     * 景深是否**可用**。
+     *
+     * 2026-11-30 起判据是 **alpha.mp4**（而不是 `depth.mp4`）：alpha 一产出就把 depth 删掉
+     * （一份 1200×2670/6s 的 depth 约 62MB，而渲染链只用 alpha），所以"有没有景深"
+     * 等价于"有没有转好的 alpha"。
+     */
+    val hasVideoDepth: Boolean
+        get() = videoDepth && alphaFileOf()?.isFile == true
 }
 
 /**
@@ -98,11 +278,21 @@ internal object RasterStore {
      *
      * 2（2026-11-13）：加 `mirror` 字段。旧文件缺这个字段 ⇒ 读成 true（= 加开关之前的行为），
      * **零迁移**。
+     * 3（2026-11-28）：加 `video` / `videoDepth`。旧文件缺 ⇒ null / false，仍然是纯图片组，
+     * **零迁移**。
      */
-    private const val META_VERSION = 2
+    private const val META_VERSION = 3
 
     /** 卡片封面解码时的**短边**目标（卡片宽 45% × 屏宽 ≈ 540px，短边给 540 足够）。 */
     const val CARD_SHORT_SIDE = 540
+
+    /**
+     * 视频封面**大图**的短边（2026-11-30）。
+     *
+     * 主页背景要铺满 1200×2670，540 的那份放大 2.2 倍会糊。1200 与屏幕短边相同，
+     * 视频源本身就是 1200×2670 ⇒ 实际等于「按原尺寸存」，没有上采样。
+     */
+    const val HOME_COVER_SHORT_SIDE = 1200
 
     /** 浮页排序行的小缩略图**短边**（显示只有 32×56dp）。 */
 
@@ -139,7 +329,8 @@ internal object RasterStore {
     fun list(ctx: Context, order: List<String> = emptyList()): List<RasterGroup> = runCatching {
         val found = root(ctx).listFiles()
             ?.mapNotNull { if (it.isDirectory) load(it) else null }
-            ?.filter { it.items.isNotEmpty() }
+            // ⚠️ 视频组天然没有图片条目 ⇒ 只看 `items` 会把视频组整组过滤掉。
+            ?.filter { it.items.isNotEmpty() || it.hasVideo }
             ?.sortedByDescending { it.createdAt }
             ?: emptyList()
         if (order.isEmpty()) return@runCatching found
@@ -159,6 +350,9 @@ internal object RasterStore {
         val names = (0 until arr.length())
             .map { arr.optString(it) }
             .filter { it.isNotEmpty() && File(dir, it).isFile }
+        // 视频组三件套：主文件必须在，景深以文件实际存在为准（不信 meta 里的布尔）。
+        val videoName = o.optString("video").takeIf { it.isNotEmpty() && File(dir, it).isFile }
+        val depthName = videoName?.let { it.substringBeforeLast('.') + DEPTH_SUFFIX }
         RasterGroup(
             id = o.optString("id").ifEmpty { dir.name },
             dir = dir,
@@ -166,6 +360,11 @@ internal object RasterStore {
             createdAt = o.optLong("createdAt", dir.name.toLongOrNull() ?: 0L),
             // 旧 meta 没有这一项 ⇒ 开（2026-11-13：= 加开关之前的行为）。
             mirror = o.optBoolean("mirror", true),
+            video = videoName,
+            videoDepth = o.optBoolean("videoDepth", false) &&
+                depthName != null && File(dir, depthName).isFile,
+            // 0 = 旧组没记过（那时只显示「视频」，不显示秒数）。
+            videoDurationMs = o.optLong("videoDurationMs", 0L),
         )
     }.onFailure {
         Log.w(TAG, "读 ${dir.name} 失败：${it.message}")
@@ -196,6 +395,9 @@ internal object RasterStore {
                 .put("createdAt", group.createdAt)
                 .put("items", org.json.JSONArray(arr))
                 .put("mirror", group.mirror)
+                .put("video", group.video ?: "")
+                .put("videoDepth", group.videoDepth)
+                .put("videoDurationMs", group.videoDurationMs)
             File(group.dir, META).writeText(o.toString())
         }.onFailure {
             Log.w(TAG, "写 meta 失败：${it.message}")
@@ -649,6 +851,375 @@ internal object RasterStore {
         val b = runCatching { File(group.dir, "$name.mask.png").delete() }.getOrDefault(false)
         return a || b
     }
+
+    // ───────────────────────── 视频光栅（2026-11-28）─────────────────────────
+
+    /** 视频导入结果。[error] 非空时其余字段无意义。 */
+    internal data class VideoImport(
+        /** 落盘文件名（组目录内，形如 `vid_<ts>.mp4`）。 */
+        val name: String,
+        val durationMs: Long,
+        val width: Int,
+        val height: Int,
+        /** 首帧封面（调用方负责写盘 / 回收）。 */
+        val cover: Bitmap?,
+        val error: String? = null,
+    )
+
+    /**
+     * 导入一个视频：**按裁剪区间容器级截取 + 抽首帧封面**。
+     *
+     * 为什么是容器级截取（`MediaExtractor` + `MediaMuxer`，不重编码）：
+     * 秒级完成，不需要 `MediaCodec` 那一整套。
+     *
+     * 区间由裁剪页（`VideoTrimActivity`）给出：`trimOutMs - trimInMs` 夹在
+     * [MIN_VIDEO_MS]~[MAX_VIDEO_MS] 之间。缺省 0~[MAX_VIDEO_MS] 等于「取前 6 秒」。
+     *
+     * ⚠️ 音频轨**一律丢弃**（`MediaMuxer` 只 addTrack 视频）⇒ 壁纸永远无声。
+     *
+     * 文件名带时间戳（`vid_<ts>.mp4`）而不是固定名：换视频时旧的一套必须留着回滚
+     * （用户可能点 ✕ 取消），清理推迟到 ✔ 保存（见 `RasterGroupSheet.finish`）。
+     */
+    fun importVideo(
+        ctx: Context,
+        group: RasterGroup,
+        uri: Uri,
+        trimInMs: Long = 0L,
+        trimOutMs: Long = MAX_VIDEO_MS,
+        crop: SpatialCrop.Crop = SpatialCrop.DEFAULT,
+    ): VideoImport {
+        val meta = VideoCropTranscoder.probe(ctx, uri)
+            ?: return VideoImport("", 0, 0, 0, null, "读不到视频信息")
+        if (!meta.valid) return VideoImport("", meta.durationMs, 0, 0, null, "视频没有画面轨")
+        if (meta.durationMs < MIN_VIDEO_MS) {
+            return VideoImport("", meta.durationMs, meta.dispW, meta.dispH, null, "视频太短（至少 1 秒）")
+        }
+
+        // 区间夹在 [0, 原片时长] 内，且至少 1 秒（裁剪页已经夹过，这里再兜一层 —— 传进来的
+        // 可能是旧调用方或异常值）。
+        val inMs = trimInMs.coerceIn(0L, (meta.durationMs - MIN_VIDEO_MS).coerceAtLeast(0L))
+        val outMs = trimOutMs.coerceIn(
+            inMs + MIN_VIDEO_MS,
+            minOf(meta.durationMs, inMs + MAX_VIDEO_MS),
+        )
+        val spanMs = outMs - inMs
+
+        // 输出框 = 屏幕画幅（预览卡与最终壁纸都是这个比例），上限也取屏幕分辨率
+        // ⇒ 更大的源分辨率在这里就被压掉，后面 kf / 景深 / alpha 全部按新尺寸走。
+        val (scrW, scrH) = screenSizeOf(ctx)
+        VideoCropTranscoder.setScreenSize(scrW, scrH)
+        val (hx, hy) = VideoCropTranscoder.coverHalf(meta.dispW, meta.dispH, scrW, scrH)
+        val zoom = crop.zoom.coerceIn(SpatialCrop.ZOOM_MIN, SpatialCrop.ZOOM_MAX)
+        val cropW = (meta.dispW * 2f * hx / zoom).roundToInt().coerceAtLeast(2)
+        val cropH = (meta.dispH * 2f * hy / zoom).roundToInt().coerceAtLeast(2)
+        val (outW, outH) = VideoCropTranscoder.outputSize(cropW, cropH, scrW, scrH)
+
+        group.dir.mkdirs()
+        val name = "$VIDEO_PREFIX${System.currentTimeMillis()}.mp4"
+        val dst = File(group.dir, name)
+        // 2026-11-29：**不再 remux，改成重编码**（要改画幅就必须过一遍 GL）。
+        // 耗时从「毫秒」变成「2~4 秒」，换来后续每一步的输入都变小。
+        val r = runCatching {
+            VideoCropTranscoder.transcode(ctx, uri, dst, inMs, outMs, meta, crop, outW, outH)
+        }.getOrElse { t ->
+            // 2026-11-29：`transcode` **不该**抛（内部 `runOnce` 已 catch(Throwable) 并转成
+            // `Result.msg`）。真抛了说明是它之外的问题，而用户看到的 toast 只有 message、
+            // 没有类名也没有 HEVC/AVC 前缀 —— 光凭 toast 定位不了，这里把栈落到 run_log.txt。
+            RunLog.append(
+                ctx,
+                "光栅壁纸 · 视频裁剪（transcode 抛出）",
+                listOf(
+                    "源=$uri",
+                    "区间=$inMs~$outMs  输出=${outW}x$outH  crop=${crop.cx},${crop.cy},z${crop.zoom}",
+                    "源尺寸=${meta.dispW}x${meta.dispH}（编码 ${meta.encW}x${meta.encH}，rot=${meta.rotation}）",
+                    t.stackTraceToString(),
+                ),
+                ok = false,
+            )
+            VideoCropTranscoder.Result(false, msg = t.message ?: "未知异常")
+        }
+        if (!r.ok) {
+            runCatching { dst.delete() }
+            return VideoImport("", meta.durationMs, meta.dispW, meta.dispH, null, "裁剪失败：${r.msg}")
+        }
+        val cover = runCatching { firstFrame(dst) }.getOrNull()
+        if (cover == null) {
+            runCatching { dst.delete() }
+            return VideoImport(
+                name, meta.durationMs, r.width, r.height, null, "视频解不出首帧（编码不支持？）",
+            )
+        }
+        // 时长报**截出来的那段**（不是原片）—— 二级页胶囊「视频 Xs」要显示它
+        return VideoImport(name, spanMs, r.width, r.height, cover)
+    }
+
+    /** 整块显示区尺寸（含状态栏/导航栏）—— 输出框比例与分辨率上限都按它。 */
+    private fun screenSizeOf(ctx: Context): Pair<Int, Int> = runCatching {
+        val b = ctx.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
+        b.width() to b.height()
+    }.getOrElse {
+        val dm = ctx.resources.displayMetrics
+        dm.widthPixels to dm.heightPixels
+    }
+
+    /** 取视频第一帧（封面用）。 */
+    private fun firstFrame(video: File): Bitmap? {
+        val mmr = MediaMetadataRetriever()
+        return try {
+            mmr.setDataSource(video.absolutePath)
+            mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } finally {
+            runCatching { mmr.release() }
+        }
+    }
+
+    /**
+     * 写视频封面：**两份**（2026-11-30）。
+     *
+     * * `<video>.cover.jpg` —— 短边 [CARD_SHORT_SIDE]（540），卡片流用（32×56dp，够用且省内存）；
+     * * `<video>.cover_hi.jpg` —— 短边 [HOME_COVER_SHORT_SIDE]（1200 = 屏幕短边），
+     *   主页「背景同步应用状态」铺满 1200×2670 用。
+     *
+     * 两份都由同一张 [frame] 缩放，不额外解码；任一写失败都算失败（调用方会删整套）。
+     */
+    fun saveVideoCover(group: RasterGroup, video: String, frame: Bitmap): Boolean {
+        val out = group.coverFileOf(video) ?: return false
+        val hi = group.coverHiFileOf(video) ?: return false
+        val a = writeJpeg(frame, out, CARD_SHORT_SIDE)
+        val b = writeJpeg(frame, hi, HOME_COVER_SHORT_SIDE)
+        return a && b
+    }
+
+    /** 按短边 [shortSide] 缩到不超过原尺寸，再存 JPEG 90。 */
+    private fun writeJpeg(frame: Bitmap, out: File, shortSide: Int): Boolean = runCatching {
+        val short = min(frame.width, frame.height)
+        val scale = shortSide.toFloat() / short
+        val bmp = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                frame,
+                (frame.width * scale).roundToInt().coerceAtLeast(1),
+                (frame.height * scale).roundToInt().coerceAtLeast(1),
+                true,
+            )
+        } else {
+            frame
+        }
+        FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+        if (bmp !== frame) bmp.recycle()
+        out.isFile && out.length() > 0
+    }.getOrDefault(false)
+
+    /** 把一个视频的**全套**（本体 / 景深 / alpha / 全关键帧 / 索引 / 封面）全删掉。 */
+    fun deleteVideoFiles(group: RasterGroup, video: String) {
+        runCatching { File(group.dir, video).delete() }
+        runCatching { group.depthFileOf(video)?.delete() }
+        runCatching { group.alphaFileOf(video)?.delete() }
+        runCatching { group.alphaIndexFileOf(video)?.delete() }
+        val kf = group.keyframeFileOf(video)
+        runCatching { kf?.delete() }
+        // ⚠️ 索引必须一起删（2026-11-29）：只删 `kf.mp4` 会留下孤儿 `.kf.idx`，
+        //    换视频后如果新视频恰好用了同名 kf（不会）倒无所谓，但目录会越积越脏，
+        //    而且 `isIndexV2` 判据读到残留索引会误判"已优化"。
+        runCatching { kf?.let { KeyframeTranscoder.indexFileOf(it).delete() } }
+        runCatching { group.coverFileOf(video)?.delete() }
+        runCatching { group.coverHiFileOf(video)?.delete() }
+    }
+
+    /**
+     * 删景深数据（`alpha.mp4` **和**可能残留的 `depth.mp4`），视频本体与封面保留。
+     *
+     * 2026-11-30 起正常流程下 depth 在 alpha 产出后就删了，这里保留删除动作只为兜两种残留：
+     * ① alpha 转码失败后 depth 留在盘上；② 旧版本算过、还没清过的组。
+     * 两个一起删：只删 depth 的话 `alpha.mp4` 还在，渲染链会继续用旧的 alpha。
+     */
+    fun deleteVideoDepth(group: RasterGroup): Boolean = runCatching {
+        val a = group.depthFileOf()?.delete() == true
+        val b = group.alphaFileOf()?.delete() == true
+        val c = group.alphaIndexFileOf()?.delete() == true
+        a || b || c
+    }.getOrDefault(false)
+
+    /**
+     * 把 `<video>.depth.mp4` 转成灰度 alpha 视频（`<video>.alpha.mp4`，2026-11-28）。
+     *
+     * 纯 Kotlin 解码（RLE）+ MediaCodec 编码，不依赖任何 native 库 ——
+     * 算法与格式见 [DepthVideoTranscoder]。
+     *
+     * **阻塞**，调用方必须在 IO 线程。
+     */
+    fun buildAlphaVideo(
+        group: RasterGroup,
+        video: String,
+        allKeyframes: Boolean = false,
+    ): DepthVideoTranscoder.Result {
+        val depth = group.depthFileOf(video)
+            ?: return DepthVideoTranscoder.Result(false, 0, 0, 0, "组路径异常")
+        if (!depth.isFile) return DepthVideoTranscoder.Result(false, 0, 0, 0, "景深文件不存在")
+        val out = group.alphaFileOf(video)
+            ?: return DepthVideoTranscoder.Result(false, 0, 0, 0, "组路径异常")
+        val r = DepthVideoTranscoder.transcode(depth, out, allKeyframes)
+        // 全关键帧的 alpha 也写一份样本索引 ⇒ 渲染器能直读，倒放才不会被它拖慢
+        if (r.ok && allKeyframes) {
+            runCatching { KeyframeTranscoder.writeIndex(out, group.alphaIndexFileOf(video)!!) }
+        }
+        return r
+    }
+
+    /**
+     * 请求 aod 生成视频景深（2026-11-28）。
+     *
+     * **为什么必须绕 aod**：`com.xiaomi.aiservice` 有一份包名白名单
+     *（`shared_prefs/authorize.xml`），里面只有 `com.miui.aod` 这些系统应用。
+     * 我们的 app 直接调会被静默拒绝：`isSupport()` 返回 false，硬调 `segmentByFd()`
+     * 也只拿到 specCode=0 然后不处理、不回调。
+     *
+     * **为什么交换目录必须用外部**：内部私有目录 `/data/user/0/<pkg>` 是 `drwx------`，
+     * aod（uid 1000）在 DAC 层就进不去；而 aod 有 `MANAGE_EXTERNAL_STORAGE`，
+     * 外部专属目录双方都能读写。
+     *
+     * ⚠️ 阻塞调用：调用方必须在 IO 线程，最长等 [VIDEO_DEPTH_TIMEOUT_MS]。
+     *
+     * @return null = 成功；非空 = 给用户看的失败原因。
+     */
+    fun requestVideoDepth(ctx: Context, group: RasterGroup, video: String): String? {
+        // 源：**全 I 帧**（2026-11-29 起裁剪直出，`kfOrMain` 对旧数据仍优先 `.kf.mp4`）。
+        // 全 I 帧没有 P/B 依赖链、每帧独立解码 ⇒ 喂 `video_segment` 比普通 GOP 快。
+        val src = group.keyframeFileOf(video)?.takeIf { it.isFile } ?: File(group.dir, video)
+        if (!src.isFile) return "源视频不存在"
+        val t0 = System.currentTimeMillis()
+        // 交换目录换成 `Android/media/<pkg>`（2026-12-02）：
+        // `Android/data/<pkg>` 在系统升级后对其它应用**不可达**（即使 aod 有
+        // MANAGE_EXTERNAL_STORAGE）⇒ aod 的 `listFiles` 一直返回 null、worker 静默空转。
+        // `Android/media` 是 Android 11+ 特意保留的公开区，双方都能读写。
+        val mediaRoot = ctx.getExternalMediaDirs()?.firstOrNull() ?: return "外部存储不可用"
+        val dir = File(mediaRoot, "vseg")
+        if (!dir.isDirectory && !dir.mkdirs()) return "无法创建交换目录"
+        // 清残留（2026-12-02）：aod 可能在 App 超时之后才写完产物，目录里会攒下 60MB+ 的
+        // 孤儿 `_in.mp4` / `_depth.mp4`（用户实测「只生成一次却有两个 depth」就是两轮 token
+        // 各写了一份）。只清 10 分钟前的，正在处理的绝不碰。
+        runCatching {
+            val cutoff = System.currentTimeMillis() - RESIDUE_TTL_MS
+            dir.listFiles { f ->
+                f.isFile && f.lastModified() < cutoff &&
+                    (f.name.endsWith("_in.mp4") || f.name.endsWith("_depth.mp4"))
+            }?.forEach { it.delete() }
+        }
+
+        var lastErr = "超时：aod 侧没有响应"
+        // 记录每轮「aod 是否就绪」：root 唤醒这条链到底通不通，失败时也能事后看。
+        val notes = ArrayList<String>(MAX_DEPTH_ROUNDS + 1)
+        val deadlineAll = System.currentTimeMillis() + VIDEO_DEPTH_TIMEOUT_MS
+        for (round in 1..MAX_DEPTH_ROUNDS) {
+            if (System.currentTimeMillis() >= deadlineAll) break
+            // 每轮换 token：aod 的文件监听只认**新文件名**，同名重写不会重新触发。
+            val token = "${System.currentTimeMillis()}_${(0..999).random()}"
+            val inFile = File(dir, "${token}_in.mp4")
+            val outFile = File(dir, "${token}_depth.mp4")
+            val req = File(dir, "$token.json")
+            val result = File(dir, "${token}_result.json")
+            var settled = false
+            try {
+                // ① 先把 aod 主进程叫起来。**叫醒 ≠ 按住**（oom_score_adj 写不了，见 AodKeepAlive），
+                //    所以整段是「拉起 → 发请求 → 超时再来一轮」。
+                val ready = AodKeepAlive.ensure()
+                notes.add("第 $round 轮：aod ${if (ready) "就绪" else "未起来"}")
+                // ② 源视频复制到外部：aod 进不去我们的私有目录。
+                src.copyTo(inFile, overwrite = true)
+                val payload = JSONObject()
+                    .put("token", token)
+                    .put("in", inFile.name)
+                    .put("out", outFile.name)
+                // 先写 .tmp 再 rename：aod 只认 `.json`，避免读到写了一半的文件。
+                val tmp = File(dir, "$token.tmp")
+                tmp.writeText(payload.toString())
+                if (!tmp.renameTo(req)) return "请求写入失败（磁盘不可写？）"
+
+                val roundDeadline = minOf(deadlineAll, System.currentTimeMillis() + DEPTH_ROUND_MS)
+                while (System.currentTimeMillis() < roundDeadline) {
+                    if (result.isFile) {
+                        val r = runCatching { JSONObject(result.readText()) }.getOrNull()
+                        if (r != null && r.optString("token") == token) {
+                            if (!r.optBoolean("ok")) {
+                                lastErr = r.optString("msg").ifEmpty { "生成失败（aod 未给出原因）" }
+                                settled = true
+                                break
+                            }
+                            val dst = group.depthFileOf(video) ?: return "组路径异常"
+                            if (!outFile.isFile || outFile.length() == 0L) {
+                                lastErr = "产物为空"
+                                settled = true
+                                break
+                            }
+                            // ⚠️ 用 **mv** 而不是 cp（2026-12-02 用户要求）：交换目录里的产物
+                            // 本来就是一次性的，cp 会让它在 `Android/media` 里残留到 10 分钟清理
+                            // 窗口才被删（62MB × N）。mv 直接搬走，源文件当场消失。
+                            //
+                            // mv 跨文件系统时会退化成 copy+unlink，效果一致；权限原样带过来
+                            // （0660，属主 AI 服务），所以仍要 chmod 666 —— 否则 App 侧
+                            // `MediaExtractor` 报「Failed to instantiate extractor」。
+                            val cp = RootShell.run(
+                                "mv -f '${outFile.absolutePath}' '${dst.absolutePath}'" +
+                                    " && chmod 666 '${dst.absolutePath}'",
+                            )
+                            if (!cp.ok || !dst.isFile || dst.length() == 0L) {
+                                lastErr = "产物复制失败：${cp.output.take(100)}"
+                                settled = true
+                                break
+                            }
+                            RunLog.append(
+                                ctx,
+                                "光栅壁纸 · 视频景深（第 $round 轮成功）",
+                                listOf(
+                                    "耗时 ${System.currentTimeMillis() - t0} ms",
+                                    "源 ${src.name}（${src.length() / 1024} KB）",
+                                ),
+                            )
+                            return if (dst.isFile) null else "产物写入失败"
+                        }
+                    }
+                    Thread.sleep(250)
+                }
+                if (!settled) lastErr = "第 $round 轮超时（aod 未给出结果）"
+            } catch (t: Throwable) {
+                lastErr = "请求失败：${t.message}"
+            } finally {
+                runCatching { req.delete() }
+                runCatching { result.delete() }
+                runCatching { inFile.delete() }
+                runCatching { outFile.delete() }
+            }
+        }
+        RunLog.append(
+            ctx,
+            "光栅壁纸 · 视频景深（失败）",
+            listOf("源 ${src.name}（${src.length() / 1024} KB）", lastErr) + notes,
+            ok = false,
+        )
+        return lastErr
+    }
+
+    /** 景深请求最多尝试几轮（每轮都会重新叫醒 aod）。 */
+    private const val MAX_DEPTH_ROUNDS = 2
+
+    /** 交换目录里孤儿产物的存活期：超过这个时间还没被取走的 `_in/_depth.mp4` 一律清掉。 */
+    private const val RESIDUE_TTL_MS = 10 * 60_000L
+
+    /**
+     * 单轮等结果的上限。
+     *
+     * 用户实测：**成功那次的真实耗时约 25 秒**（1200×2670、6 秒素材），且随内容复杂度与
+     * 设备性能浮动 ⇒ 给到 45 秒。之前的 12 秒比"已知成功耗时"还短，每轮都在算到一半时
+     * 被打断、换新 token 重来，永远跑不完（2026-11-30 修）。
+     */
+    private const val DEPTH_ROUND_MS = 45_000L
+
+    /**
+     * 等 aod 生成视频景深的**总**时间上限。
+     *
+     * 2 轮 × 45 秒 + 叫醒开销。宁可让用户多等，也不要在他看着「处理中…」时把还在算的
+     * 任务打断 —— 换 token 重发等于让 aod 从头再来。
+     */
+    private const val VIDEO_DEPTH_TIMEOUT_MS = 100_000L
 
     /** 卡片封面（按短边 [CARD_SHORT_SIDE] 采样）。 */
     /**

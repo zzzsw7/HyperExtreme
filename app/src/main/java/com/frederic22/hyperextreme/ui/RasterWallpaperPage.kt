@@ -44,11 +44,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import com.frederic22.hyperextreme.data.KeyframeOptimizer
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.RasterControl
 import com.frederic22.hyperextreme.data.RasterFlag
 import com.frederic22.hyperextreme.data.RasterGroup
 import com.frederic22.hyperextreme.data.RasterStore
+import com.frederic22.hyperextreme.data.RunLog
 import com.frederic22.hyperextreme.data.WallpaperProc
 import com.frederic22.hyperextreme.wallpaper.DynamicWallpaperPermission
 import com.frederic22.hyperextreme.wallpaper.RasterServiceTarget
@@ -164,8 +166,6 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     // 浮页：null = 新建；非 null = 编辑该组
     var sheetOpen by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<RasterGroup?>(null) }
-    // 本次打开浮页是否要**同时拉起系统选图**（只有新建时true，用户 2026-11-03）。
-    var autoPick by remember { mutableStateOf(false) }
     // 待删除的组；非 null 时弹确认框（确认后才真删）。
     var pendingDelete by remember { mutableStateOf<RasterGroup?>(null) }
     // 正在播删除动画的组 id：卡片 + 删除钮一起缩小淡出，**播完才真删**（用户 2026-11-03）。
@@ -341,9 +341,6 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     fun openSheet(g: RasterGroup?) {
         haptic()
         editing = g
-        // 新建时要把系统选图**一起拉起来**（用户 2026-11-03）：选中几张就导入几张，
-        // 直接关掉选择器则连浮页一起收回（见 `RasterGroupSheet` 的 `autoPick`）。
-        autoPick = g == null
         sheetOpen = true
     }
 
@@ -432,6 +429,29 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         if (other != null) {
             conflictOther = other
             showConflict = true
+            return
+        }
+        // **播放版本闸门**（2026-11-29 用户定）：只允许「全关键帧 + 带索引」的视频被应用。
+        // 导入成功就会自动优化，所以这里通常是直接过的；走到优化分支只有两种可能：
+        //   ① 优化时模块被关 / 进程被杀，转码没跑完；
+        //   ② 老数据（1101069 之前的组还没优化过）。
+        // 转码只要几秒，所以先提示、转完自动续跑，不让用户再点一次。
+        val video = g.video
+        if (video != null && !KeyframeOptimizer.isPlayable(g, video)) {
+            AppToast.show(ctx, "正在优化视频性能，完成后自动应用", long = true)
+            KeyframeOptimizer.ensure(ctx, g, video) { ok, why ->
+                if (ok) {
+                    applyGroup(g)
+                } else {
+                    AppToast.show(ctx, "视频性能优化失败，无法应用", long = true)
+                    RunLog.append(
+                        ctx,
+                        "光栅壁纸 · 视频性能优化",
+                        listOf("组 ${g.id}，视频 $video", "应用前优化失败：$why"),
+                        ok = false,
+                    )
+                }
+            }
             return
         }
         if (mountMode == RASTER_MOUNT_SERVICE) {
@@ -611,10 +631,25 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
                 items = groups.map { g ->
                     // 不足 3 张时渲染层强制镜像 ⇒ 胶囊按**实际生效值**显示。
                     val mirrorOn = g.items.size < 3 || g.mirror
+                    // 视频组（2026-11-28）：`coverFile` 取的是 `items[baseIndex]`，视频组没有图片条目
+                    // ⇒ 得单独用首帧截图；胶囊也换成「视频 / 视频 · 景深」
+                    //（景深有没有直接决定渲染走 dv.glsl 还是普通视频，值得一眼看出来）。
+                    val video = g.video != null
                     CoverItem(
                         id = g.id,
-                        cover = g.coverFile,
-                        badge = "${g.items.size}张 镜像${if (mirrorOn) "开" else "关"}",
+                        cover = if (video) {
+                            g.coverFileOf()?.takeIf { it.isFile } ?: g.coverFile
+                        } else {
+                            g.coverFile
+                        },
+                        badge = if (video) {
+                            // 「视频 6s」—— 秒数**向上取整**（6001ms 显示 7s），
+                            // 老组没记过时长（0）就只显示「视频」。
+                            val ms = g.videoDurationMs
+                            if (ms > 0) "视频 ${(ms + 999) / 1000}s" else "视频"
+                        } else {
+                            "${g.items.size}张 镜像${if (mirrorOn) "开" else "关"}"
+                        },
                     )
                 },
                 initialPage = if (groups.isEmpty()) 0 else 1,
@@ -852,6 +887,9 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
             ParallaxSliderRow(
                 title = "最大幅度角度",
                 text = "${maxAngle}°",
+                // 视频组的满量程角走 vivo 同构（`RasterGlCore.videoEndAngleRad`，按视频时长算），
+                // 这个滑块**只服务图片光栅**（2026-11-29 用户要求在这里写明）。
+                summary = "仅在应用图片时生效",
                 value = maxAngle.toFloat(),
                 range = MaskPrefs.RASTER_ANGLE_MIN.toFloat()..MaskPrefs.RASTER_ANGLE_MAX.toFloat(),
                 steps = sliderSteps(
@@ -912,7 +950,6 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     RasterGroupSheet(
         show = sheetOpen,
         group = editing,
-        autoPick = autoPick,
         onDismiss = {
             // 关闭浮页（2026-11-13）：
             // * **编辑**（editing != null）⇒ reload **保持当前列表顺序**，列表不重排、视野不动；
@@ -920,14 +957,15 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
             keepOrderOnReload = editing != null
             sheetOpen = false
             editing = null
-            autoPick = false
             reload++
         },
     )
 
-    // 删除确认（2026-11-03）：不允许一点就删，整组图片缓存都跟着没了。
+    // 删除确认（2026-11-03）：不允许一点就删，整组缓存（图片或视频）都跟着没了。
     DeleteRasterDialog(
         show = pendingDelete != null,
+        // 图片与视频**互斥**（`finish()` 里按保存时的页决定留哪一边），所以这里只有一个判据。
+        hasVideo = pendingDelete?.hasVideo == true,
         onDismissRequest = { pendingDelete = null },
         onConfirm = { pendingDelete?.let { deleteGroup(it) } },
     )
@@ -938,11 +976,11 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     RasterClearAllDialog(
         show = showClearAll,
         summary = when {
-            serviceRunning -> "所有光栅壁纸组合内的图片缓存将被清除。当前光栅壁纸正在运行，" +
+            serviceRunning -> "所有光栅壁纸组合内的图片与视频缓存将被清除。当前光栅壁纸正在运行，" +
                 "点击“清除”后将自动恢复到系统默认壁纸。"
-            inUseId.isNotEmpty() -> "所有光栅壁纸组合内的图片缓存将被清除。当前光栅壁纸正在运行，" +
+            inUseId.isNotEmpty() -> "所有光栅壁纸组合内的图片与视频缓存将被清除。当前光栅壁纸正在运行，" +
                 "点击“清除”后将自动关闭替换。"
-            else -> "所有光栅壁纸组合内的图片缓存将被清除。"
+            else -> "所有光栅壁纸组合内的图片与视频缓存将被清除。"
         },
         onDismissRequest = { showClearAll = false },
         onConfirm = {
@@ -1012,7 +1050,8 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
  *
  * 标题 / 正文 / 按钮语义由用户定死：
  * * 标题「删除此组合？」
- * * 正文「组合内的图片缓存将被删除」
+ * * 正文按组类型分：「组合内的**图片**缓存将被删除」/「组合内的**视频**缓存将被删除」
+ *   （2026-11-29 用户要求：视频组要说视频缓存。图片与视频互斥，不存在两者都有的组）
  * * 取消 / 确认两个键，**确认键用 miuix 警示主题色**（`colorScheme.error` 底 + `onError` 字）
  *
  * 结构照 [FeatureConflictDialog]：正文走 `WindowDialog` 的 `summary`（官方正文位），
@@ -1021,12 +1060,13 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
 @Composable
 private fun DeleteRasterDialog(
     show: Boolean,
+    hasVideo: Boolean,
     onDismissRequest: () -> Unit,
     onConfirm: () -> Unit,
 ) {
     AppGlassDialog(
         title = "删除此组合？",
-        summary = "组合内的图片缓存将被删除",
+        summary = if (hasVideo) "组合内的视频缓存将被删除" else "组合内的图片缓存将被删除",
         show = show,
         onDismissRequest = onDismissRequest,
     ) {
@@ -1062,7 +1102,7 @@ private fun DeleteRasterDialog(
  * 「请确认」确认框（2026-11-03，用户给定文案）。
  *
  * * 标题「请确认」
- * * 正文「所有光栅壁纸组合内的图片缓存将被清除」
+ * * 正文「所有光栅壁纸组合内的图片与视频缓存将被清除」（2026-11-29 补上视频）
  * * 取消 / 确认，确认键用 miuix 警示色
  *
  * 结构与 [DeleteRasterDialog] 一致。

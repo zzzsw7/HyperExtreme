@@ -405,6 +405,17 @@ internal object SpatialRenderer {
     private var sensorManager: android.hardware.SensorManager? = null
     private var gravityListener: android.hardware.SensorEventListener? = null
 
+    /**
+     * 前台闸门是否已经把驱动摘掉（2026-12-01）。
+     *
+     * 为 true 时 `gravityListener == null` 且不排帧；**层一律保留** ——
+     * 视觉上只是"画面冻住"，恢复时接着上一帧的姿态继续积分（不重置基准，不会甩）。
+     */
+    private var fgPaused = false
+
+    /** 闸门订阅是否已装（幂等；`addListener` 同 lambda 重复注册会重复回调）。 */
+    private var gateHooked = false
+
     /** 一帧最多画这么多次/秒（传感器 60Hz 也够用）。 */
     private var lastDrawAt = 0L
 
@@ -1961,7 +1972,17 @@ internal object SpatialRenderer {
 
         runningKey = key
         runningScope = scope
-        startSensor(ctx)
+        hookForegroundGate()
+        fgPaused = false
+        if (ForegroundGate.drivesScope(scope)) {
+            startSensor(ctx)
+        } else {
+            // 启动即在"不该驱动"的场景（比如在别的 app 里切了 scope）：层照样挂好，只是不跑驱动。
+            fgPaused = true
+            HookRuntime.log(
+                "SPATIAL 启动即暂停（前台=${ForegroundGate.zone}，scope=$scope）—— 层挂好但不驱动",
+            )
+        }
         watchScreenOn(ctx)
         // 告诉 miwallpaper「我们的图真的在显示了」—— 它据此决定淡出时能否把系统壁纸压 0。
         setProp(com.frederic22.hyperextreme.data.SpatialFlag.PROP_RENDERING, "1")
@@ -2094,7 +2115,73 @@ internal object SpatialRenderer {
         runCatching { gravityListener?.let { sensorManager?.unregisterListener(it) } }
         gravityListener = null
         sensorManager = null
+        // 前台闸门暂停中：灭亮屏这一脚不能把传感器又注册回来（否则闸门被绕过）。
+        if (fgPaused) {
+            HookRuntime.log("SPATIAL 亮屏重建跳过（前台闸门暂停中）")
+            return
+        }
         startSensor(ctx)
+    }
+
+    // ───────────────────────── 前台闸门（2026-12-01） ─────────────────────────
+
+    /**
+     * 订阅 [ForegroundGate]（幂等）。
+     *
+     * 三条带传感器的链里，只有这条和光栅的传感器是常驻的；用户在 Scene 上看到的
+     * SystemUI 占用抬升就来自这里 —— `requestDraw` 的死区只挡了"重绘"，挡不住
+     * 每秒 50 次的传感器回调。
+     */
+    private fun hookForegroundGate() {
+        if (gateHooked) return
+        gateHooked = true
+        ForegroundGate.addListener { zone -> runCatching { onForegroundZone(zone) } }
+    }
+
+    /** 三态变化：按 scope 决定是停还是恢复。 */
+    private fun onForegroundZone(zone: Int) {
+        val scope = runningScope
+        if (scope < 0) return
+        if (ForegroundGate.drivesScope(scope)) {
+            resumeDrive("前台=$zone")
+        } else {
+            pauseDrive("前台=$zone")
+        }
+    }
+
+    /** 停驱动：**只摘传感器、不排帧**，层与内容全部保留。 */
+    private fun pauseDrive(why: String) {
+        val h = handler ?: return
+        h.post {
+            if (runningKey == null || fgPaused) return@post
+            fgPaused = true
+            if (gravityListener == null) return@post
+            runCatching { gravityListener?.let { sensorManager?.unregisterListener(it) } }
+            gravityListener = null
+            HookRuntime.log("SPATIAL 暂停驱动（$why，scope=$runningScope）—— 层保留，传感器已摘")
+        }
+    }
+
+    /**
+     * 恢复驱动：重新注册传感器并补一帧。
+     *
+     * 姿态不重置 —— 陀螺是**积分**出来的，`yaw/pitch` 接着上一帧走，
+     * 冻结期间转过的角度会在恢复后自然追上，不会甩。
+     */
+    private fun resumeDrive(why: String) {
+        val h = handler ?: return
+        h.post {
+            if (runningKey == null || !fgPaused) return@post
+            if (!ForegroundGate.screenOn()) {
+                HookRuntime.log("SPATIAL 恢复驱动跳过（灭屏，交给亮屏广播）")
+                return@post
+            }
+            val ctx = HookRuntime.appContext() ?: return@post
+            fgPaused = false
+            if (gravityListener == null) startSensor(ctx)
+            requestDraw(force = true)
+            HookRuntime.log("SPATIAL 恢复驱动（$why，scope=$runningScope）")
+        }
     }
 
     private fun startSensor(ctx: Context) {
@@ -2439,6 +2526,7 @@ internal object SpatialRenderer {
         // 渲染器重建 ⇒ AOD 状态一起归零（否则下次启动会带着上一轮的 true，主体永不复位）。
         aodActive = false
         aodDetached = false
+        fgPaused = false
         // 传感器先摘（否则回调还会往已销毁的 GL 上 post）
         runCatching { gravityListener?.let { sensorManager?.unregisterListener(it) } }
         runCatching { screenReceiver?.let { HookRuntime.appContext()?.unregisterReceiver(it) } }

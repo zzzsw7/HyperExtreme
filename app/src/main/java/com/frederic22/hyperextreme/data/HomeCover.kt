@@ -167,7 +167,7 @@ internal object HomeCover {
      * | 链 | 应用中的 id | 封面 |
      * |---|---|---|
      * | 空间 | `SERVICE` → [SpatialServiceTarget.readKey]；`HOOK` → [MaskPrefs.spatialKey] | `SpatialCandidate.cover` |
-     * | 光栅 | `SERVICE` → [RasterServiceTarget.readKey]；`HOOK` → [MaskPrefs.rasterActiveId] | `RasterGroup.coverFile` |
+     * | 光栅 | `SERVICE` → [RasterServiceTarget.readKey]；`HOOK` → [MaskPrefs.rasterActiveId] | `RasterGroup.homeCoverFile` |
      * | Alive | 只有 HOOK → [MaskPrefs.aliveActiveId] | `AliveItem.coverFile` |
      * | 视差 | —— | 不参与（用户 2026-11-25 明确「视差不管了」） |
      *
@@ -203,7 +203,10 @@ internal object HomeCover {
                         prefs.rasterActiveId
                     }
                     if (id.isEmpty()) return@runCatching null
-                    RasterStore.list(ctx).firstOrNull { it.id == id }?.coverFile
+                    // 用 `homeCoverFile` 而不是 `coverFile`（2026-11-30）：视频光栅的卡片封面
+                    // 只有 540 短边，铺 1200×2670 的主页会明显发糊；`homeCoverFile` 对视频组
+                    // 会给 `.cover_hi.jpg`（1200），图片组仍是原图。
+                    RasterStore.list(ctx).firstOrNull { it.id == id }?.homeCoverFile
                 }
 
                 WallpaperChain.ALIVE -> {

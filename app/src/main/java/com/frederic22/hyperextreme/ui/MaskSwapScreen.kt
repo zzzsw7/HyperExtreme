@@ -55,10 +55,8 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -68,13 +66,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.Dp
 import top.yukonga.miuix.kmp.blur.Backdrop
-import top.yukonga.miuix.kmp.blur.BlendColorEntry
-import top.yukonga.miuix.kmp.blur.BlurDefaults
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.blur.layerBackdrop
-import top.yukonga.miuix.kmp.blur.progressiveTextureBlur
-import top.yukonga.miuix.kmp.blur.ProgressiveBlur
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -105,11 +99,10 @@ import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.glass.GlassDialogButtonDefaults
 import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
-import top.yukonga.miuix.kmp.icon.MiuixIcons
-import top.yukonga.miuix.kmp.icon.extended.ChevronBackward
-import top.yukonga.miuix.kmp.icon.extended.Home
-import top.yukonga.miuix.kmp.icon.extended.Refresh
+import com.frederic22.hyperextreme.ui.icons.ChevronBackwardIcon
+import com.frederic22.hyperextreme.ui.icons.HomeIcon
 import com.frederic22.hyperextreme.ui.icons.InfoIcon
+import com.frederic22.hyperextreme.ui.icons.RefreshIcon
 import com.frederic22.hyperextreme.ui.icons.SettingsIcon
 import com.frederic22.hyperextreme.ui.icons.TuneIcon
 import top.yukonga.miuix.kmp.theme.LocalDismissState
@@ -155,6 +148,9 @@ private const val BottomFadeAlpha = 0.85f
 internal enum class DetailPage {
     MaskReplace, ParallaxBg, SpatialWallpaper, RasterWallpaper, AliveWallpaper, SystemUi,
 
+    /** 「LOGO 调整」二级页（2026-12-02）：我的设置页 / 系统更新页 两个 logo 与五个 dimen。 */
+    LogoAdjust,
+
     /** 第三方许可证列表（2026-11-24：从关于页拆出来的二级页，每条许可一个 Card）。 */
     Licenses,
 }
@@ -165,7 +161,7 @@ internal enum class DetailPage {
 
 /** 底部导航的四个页签 —— 以后加功能就往这里加。 */
 private enum class Tab(val label: String, val icon: ImageVector) {
-    Home("主页", MiuixIcons.Home),
+    Home("主页", HomeIcon),
     // 下面三个图标已经从 miuix-icons 提取到 `ui/icons/`（原样、Regular 字重），
     // 想改形状（比如换成实心）直接编辑那三个文件里的 pathData 即可，不用动依赖。
     Function("功能", TuneIcon),
@@ -709,67 +705,37 @@ private fun TabHost(
         // 采样 [blurBackdrop]（只含内容层，不含自己 ⇒ 不会自引用叠影）。
         if (bottomFade) {
             val darkSurface = MiuixTheme.colorScheme.surface.luminance() < 0.5f
-            // **整套参数与结构照 `GlassTopAppBar` 的渐进模糊带搬**（2026-11-25 用户定，
-            // 因为同样 80dp 半径 / 同样 backdrop，顶栏不闪、这里闪）。逐项对应：
-            //   · `graphicsLayer { alpha = 1f }`  ← 顶栏是 `alpha = bandProgress × bgAlpha`，我们恒 1
-            //   · `gradient = Bottom.copy(curve = 0.25f)` ← 顶栏 `TopBarProgressiveGradient` 同款 curve
-            //   · `blurRadius = 80f`             ← `GlassTopAppBarDefaults.ProgressiveBlurRadius`
-            //   · `colors = blurColors`          ← 顶栏那层 surface 20% 的调色
-            //   · `drawWithContent + scrimBrush` ← 顶栏那条 0.50→0 的容器色 scrim（这里镜像成底实顶虚）
-            // 唯一不抄的是顶栏的 `backdropCaptureModifier`（它把带的输出录给按钮玻璃采样，我们没这需求）。
+            // 参数已收口到 [GlassFadeBand]（2026-11-30 跟 miuix rc03：32f / curve 0.6 /
+            // 不再传 colors / scrim 0.56→0）。历史：2026-11-25 曾逐项照抄 rc01 的顶栏带
+            // （80f / curve 0.25 / surface 20% 调色 / scrim 0.50→0），因为当时顶栏不闪、这里闪。
             // 高度仍是 [BottomFadeHeight]，位置仍是贴底 —— 用户明确"除了高度"。
-            val surfaceColor = MiuixTheme.colorScheme.surface
-            val blendColors = remember(surfaceColor) {
-                listOf(BlendColorEntry(surfaceColor.copy(alpha = 0.2f)))
-            }
-            val blurColors = BlurDefaults.blurColors(blendColors = blendColors)
-            val scrimBrush = remember(surfaceColor) {
-                // 顶栏是「顶部 0.50 → 底部 0」，这里**镜像**成「底部 0.50 → 顶部 0」。
-                Brush.verticalGradient(
-                    0f to Color.Transparent,
-                    0.10f to surfaceColor.copy(alpha = 0.05f),
-                    0.25f to surfaceColor.copy(alpha = 0.16f),
-                    0.5f to surfaceColor.copy(alpha = 0.32f),
-                    0.75f to surfaceColor.copy(alpha = 0.44f),
-                    1f to surfaceColor.copy(alpha = 0.50f),
+            if (blurBackdrop != null) {
+                GlassFadeBand(
+                    backdrop = blurBackdrop,
+                    height = BottomFadeHeight,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(),
+                )
+            } else {
+                // 降级（运行时不吃 shader / 没有采样源）：退回原来的纯色遮罩。
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(BottomFadeHeight)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    (if (darkSurface) Color.Black else Color.White)
+                                        .copy(alpha = 0f),
+                                    (if (darkSurface) Color.Black else Color.White)
+                                        .copy(alpha = BottomFadeAlpha),
+                                ),
+                            ),
+                        ),
                 )
             }
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .height(BottomFadeHeight)
-                    .then(
-                        if (blurBackdrop != null) {
-                            Modifier
-                                .graphicsLayer { alpha = 1f }
-                                .progressiveTextureBlur(
-                                    backdrop = blurBackdrop,
-                                    shape = RectangleShape,
-                                    gradient = ProgressiveBlur.Bottom.copy(curve = 0.25f),
-                                    blurRadius = 80f,
-                                    colors = blurColors,
-                                    enabled = true,
-                                )
-                                .drawWithContent {
-                                    drawContent()
-                                    drawRect(brush = scrimBrush)
-                                }
-                        } else {
-                            // 降级（运行时不吃 shader）：退回原来的纯色遮罩。
-                            Modifier.background(
-                                Brush.verticalGradient(
-                                    listOf(
-                                        (if (darkSurface) Color.Black else Color.White)
-                                            .copy(alpha = 0f),
-                                        (if (darkSurface) Color.Black else Color.White)
-                                            .copy(alpha = BottomFadeAlpha),
-                                    ),
-                                ),
-                            )
-                        },
-                    ),
-            )
         }
         // 顶栏标题透明度：demo 时序 —— body 大标题（foreground blur）彻底淡出后，顶栏小标题才浮现。
         // 在 lambda 里读 `pageScroll.value`（绘制阶段取值），滚动时不会整页 recompose。
@@ -811,7 +777,7 @@ private fun TabHost(
             actions = {
                 GlassIconButtonWithFeedback(onClick = onRestartAod) {
                     Icon(
-                        imageVector = MiuixIcons.Refresh,
+                        imageVector = RefreshIcon,
                         contentDescription = "重启锁屏编辑器",
                     )
                 }
@@ -924,15 +890,21 @@ internal fun DetailTabHost(
                 navigationIcon = {
                     GlassIconButtonWithFeedback(onClick = onBack) {
                         Icon(
-                            imageVector = MiuixIcons.ChevronBackward,
+                            imageVector = ChevronBackwardIcon,
                             contentDescription = "返回",
+                            // **光学居中**（用户 2026-11-29）：箭头是三角形结构，数学居中时
+                            // 视觉重心偏右、看着"往右坠"⇒ 往左挪一点才同心。固定 1dp
+                            //（按图标宽度的 1/6 会随图标尺寸漂）。
+                            modifier = Modifier.graphicsLayer {
+                                translationX = -1.dp.toPx()
+                            },
                         )
                     }
                 },
                 actions = {
                     GlassIconButtonWithFeedback(onClick = onRestartAod) {
                         Icon(
-                            imageVector = MiuixIcons.Refresh,
+                            imageVector = RefreshIcon,
                             contentDescription = "重启锁屏编辑器",
                         )
                     }

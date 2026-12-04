@@ -37,9 +37,9 @@ android {
         minSdk = 33
         targetSdk = 37
         // CI 构建可覆盖版本号：`-PheVersionCode=900123 -PheVersionName=ci.123`。
-        // 本地/发行构建不带这两个参数，回落到上游的版本号。
-        versionCode = (findProperty("heVersionCode") as String?)?.toInt() ?: 1101034
-        versionName = (findProperty("heVersionName") as String?) ?: "1.1 Beta1"
+        // 本地/发行构建不带这两个参数，回落到上游这一版的版本号。
+        versionCode = (findProperty("heVersionCode") as String?)?.toInt() ?: 1102006
+        versionName = (findProperty("heVersionName") as String?) ?: "1.1 Beta2"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -123,7 +123,8 @@ dependencies {
     implementation(libs.jetbrains.compose.foundation)
     implementation(libs.miuix.core)
     implementation(libs.miuix.ui)
-    implementation(libs.miuix.icons)
+    // ⚠️ 0.9.5-rc03 起上游删除了 miuix-icons（改为可变字重 miuix-icons-symbol）。
+    // 项目只有 7 个图标、且要保字形不变 ⇒ 已按 rc01 的 Regular 段本地提取到 `ui/icons/`，不再引入图标库。
     // 玻璃底：miuix 官方的 miuix-blur（AGSL 手写可分离高斯 + 自适应降采样）。
     implementation(libs.miuix.blur)
     // 0.9.5 新增模块：下拉 / 弹窗 / 顶栏的 OS4 玻璃组件，以及它们依赖的材质与描边。

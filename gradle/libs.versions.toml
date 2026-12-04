@@ -3,9 +3,10 @@ agp = "9.4.1"
 kotlin = "2.4.20"
 compose-multiplatform = "1.13.0-rc01"
 androidx-activity = "1.13.0"
-# 0.9.5-rc01（2026-11-25）：beta02 起强制 compose-multiplatform 1.13.0-rc01，故两者同升。
-# 性能改动集中在 beta02 / beta04（渐进模糊管线、GraphicsLayer 复用、GlassTopAppBar shader 缓存）。
-miuix = "0.9.5-rc01"
+# 0.9.5-rc03（2026-11-30）：修 `GlassIconButton` 漏传 interactionSource（82736322）⇒ 自带按压反馈恢复。
+# ⚠️ rc03 删除了 miuix-icons / miuix-glass-icons（breaking）⇒ 图标改为本地 `ui/icons/` 提取，不再依赖图标库。
+# compose-multiplatform 仍是 1.13.0-rc01（未变）。
+miuix = "0.9.5-rc03"
 # ONNX Runtime **完整版**（支持 .onnx 与 .ort）：mobile minimal build 缺 ConvInteger /
 # 一堆 custom op，实测跑不动 DA V2 int8，2026-10-22 按用户要求退回完整版。
 onnxruntime-android = "1.31.0"
@@ -15,7 +16,6 @@ androidx-activity-compose = { module = "androidx.activity:activity-compose", ver
 jetbrains-compose-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "compose-multiplatform" }
 miuix-core = { module = "top.yukonga.miuix.kmp:miuix-core", version.ref = "miuix" }
 miuix-ui = { module = "top.yukonga.miuix.kmp:miuix-ui", version.ref = "miuix" }
-miuix-icons = { module = "top.yukonga.miuix.kmp:miuix-icons", version.ref = "miuix" }
 miuix-blur = { module = "top.yukonga.miuix.kmp:miuix-blur", version.ref = "miuix" }
 # 0.9.5 新增：OS4 玻璃组件（GlassDropdownPreference / GlassDialog / GlassTopAppBar …）
 miuix-glass = { module = "top.yukonga.miuix.kmp:miuix-glass", version.ref = "miuix" }
