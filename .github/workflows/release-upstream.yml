@@ -9,6 +9,11 @@ on:
   schedule:
     - cron: '0 */6 * * *'
   workflow_dispatch:
+  # 人手动把冲突解好推上来时，也立刻跑一轮（正文里记着 upstream: <tag>，发过的会跳过）。
+  # 工作流自己推合并提交时带 [skip ci]，不会自己触发自己。
+  push:
+    branches:
+      - main
 
 permissions:
   contents: write
@@ -89,6 +94,17 @@ jobs:
           # amend 会改掉上一个提交、把 push 变成 non-fast-forward。
           git commit -m "release: $VNAME [skip ci]" || true
           # 合并结果 + 新版本号一起推回分支：tag 才不会指在旧提交上，下次也从最新代码合并。
+          # 上游改了 .github/workflows 时，工作流里的 App token 没有 workflows 权限，push 会被
+          # 拒（refusing to allow a GitHub App to create or update workflow ...），整轮就白跑了。
+          # 本仓库的流水线是自己的版本，遇到这种情况保留本仓库的，只把合并推上去。
+          if [ -n "$(git diff --name-only "origin/${GITHUB_REF_NAME}" HEAD -- .github/workflows)" ]; then
+            echo "上游改动了 .github/workflows，保留本仓库的版本："
+            git diff --name-only "origin/${GITHUB_REF_NAME}" HEAD -- .github/workflows
+            rm -rf .github/workflows
+            git checkout "origin/${GITHUB_REF_NAME}" -- .github/workflows
+            git add -A .github/workflows
+            git commit --amend --no-edit
+          fi
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
       - name: Set up JDK 21
