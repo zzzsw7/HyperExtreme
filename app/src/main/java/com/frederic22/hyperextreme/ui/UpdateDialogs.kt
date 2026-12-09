@@ -22,7 +22,7 @@ import top.yukonga.miuix.kmp.theme.LocalDismissState
 internal val ReleaseEntries = listOf(
     "打开夸克网盘" to UpdateChecker.RELEASE_QUARK,
     "打开百度网盘" to UpdateChecker.RELEASE_BAIDU,
-    "打开Github Release" to UpdateChecker.RELEASE_GITHUB,
+    "打开GitHub Releases" to UpdateChecker.RELEASE_GITHUB,
 )
 
 /**

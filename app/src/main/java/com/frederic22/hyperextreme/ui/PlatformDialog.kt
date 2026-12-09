@@ -35,7 +35,7 @@ internal const val DeveloperBilibiliUrl = "https://space.bilibili.com/204757951"
  * 文案按用户给的原话，`Github` 的拼写照抄，不要"纠正"成 GitHub。
  */
 private val PlatformEntries = listOf(
-    "打开Github" to DeveloperGithubUrl,
+    "打开GitHub" to DeveloperGithubUrl,
     "打开哔哩哔哩" to DeveloperBilibiliUrl,
     "打开酷安" to DeveloperCoolapkUrl,
 )

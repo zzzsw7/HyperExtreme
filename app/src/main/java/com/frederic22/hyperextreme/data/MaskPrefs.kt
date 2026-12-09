@@ -614,6 +614,25 @@ class MaskPrefs(context: Context) {
         get() = prefs.getBoolean(KEY_HIDE_HOME_STATUS_CARD, false)
 
     /**
+     * 「进入AOD时开启效果」（2026-12-06 / 上游 1102008 ~ 1102014，**默认关**）。
+     *
+     * 上游最终形态只剩模糊一档（七档下拉在 1102014 删除）：AOD 进出时给
+     * `NotificationShadeWindowView` 下发窗口级背后模糊，见 [`AodBlur`]。
+     * Alive 壁纸激活时让路（那是另一层壁纸，叠两层会糊成一片）。
+     */
+    val aodBlur: Boolean
+        get() = prefs.getBoolean(KEY_AOD_BLUR, false)
+
+    /**
+     * 「非全屏AOD连续过渡」（2026-12-07 / 上游 1102024，**默认开**）。
+     *
+     * 桌面按电源键时跳过系统 ~720ms 纯黑渐隐、直接走 `linkageViewAnim`，
+     * 见 [`AliveDesktopAod`]。出问题就关掉它。
+     */
+    val aliveDeskAod: Boolean
+        get() = prefs.getBoolean(KEY_ALIVE_DESK_AOD, true)
+
+    /**
      * 「主页背景同步应用状态」（2026-11-25 用户要求，**默认开**）。
      *
      * 开着时主页壁纸换成**正在应用**那条链的卡片封面（空间 / 光栅 / Alive，见 [HomeCover]）；
@@ -1028,6 +1047,14 @@ class MaskPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_HIDE_HOME_STATUS_CARD, value).commit()
     }
 
+    fun setAodBlur(value: Boolean) {
+        prefs.edit().putBoolean(KEY_AOD_BLUR, value).commit()
+    }
+
+    fun setAliveDeskAod(value: Boolean) {
+        prefs.edit().putBoolean(KEY_ALIVE_DESK_AOD, value).commit()
+    }
+
     fun setHomeBgFollowApp(value: Boolean) {
         prefs.edit().putBoolean(KEY_HOME_BG_FOLLOW_APP, value).commit()
     }
@@ -1284,6 +1311,10 @@ class MaskPrefs(context: Context) {
         const val KEY_HIDE_HOME_STATUS_CARD = "hide_home_status_card"
         /** 「主页背景同步应用状态」（2026-11-25）：默认开，壁纸跟正在应用的那条链走。 */
         const val KEY_HOME_BG_FOLLOW_APP = "home_bg_follow_app"
+        /** 「进入AOD时开启效果」（2026-12-06，默认关）：AOD 窗口级背后模糊。 */
+        const val KEY_AOD_BLUR = "aod_blur"
+        /** 「非全屏AOD连续过渡」（2026-12-07，默认开）：桌面熄屏跳过黑渐隐。 */
+        const val KEY_ALIVE_DESK_AOD = "alive_desk_aod"
 
         /** 「图片选择调用方式」：0 = 相册组件（默认）/ 1 = 文件管理组件。 */
         const val KEY_IMAGE_PICK_MODE = "image_pick_mode"

@@ -45,6 +45,7 @@ import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.AliveItem
 import com.frederic22.hyperextreme.data.AliveStore
+import com.frederic22.hyperextreme.data.UiFlags
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.WallpaperProc
 import com.frederic22.hyperextreme.data.WallpaperVersion
@@ -456,6 +457,31 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
                             Toast.LENGTH_SHORT,
                         ).show()
                     }
+                },
+            )
+        }
+
+        Spacer(Modifier.height(BLOCK_GAP))
+
+        // 「非全屏AOD连续过渡」（2026-12-07 / 上游 1102024，**默认开**）：
+        // 桌面按电源键时跳过系统 ~720ms 纯黑渐隐，直接走 linkageViewAnim。
+        // 18 个护栏字段全过才生效（竖屏桌面 / 非遮挡 / 非编辑 / 非分屏 / 非合盖 …），
+        // 本 ROM 没有 `isAodShow` ⇒ 那一条降为可选，其余照校验。
+        var deskAod by remember { mutableStateOf(prefs.aliveDeskAod) }
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            insideMargin = PaddingValues(0.dp),
+        ) {
+            SwitchRow(
+                title = "非全屏AOD连续过渡",
+                summary = "如果该选项造成系统行为异常，请关闭",
+                checked = deskAod,
+                onCheckedChange = { on ->
+                    deskAod = on
+                    prefs.setAliveDeskAod(on)
+                    UiFlags.push(prefs.aodBlur, on)
                 },
             )
         }

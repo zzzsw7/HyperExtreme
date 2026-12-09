@@ -298,6 +298,15 @@ internal object VideoSubjectOverlay {
         v.scaleY = leashScale
     }
 
+    /** 压暗渐变期间重录一帧（2026-12-06 / 上游 1102018），与 [RasterOverlay.refreshDim] 同口径。 */
+    fun refreshDim() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runCatching { view?.invalidate() }
+        } else {
+            mainHandler.post { runCatching { view?.invalidate() } }
+        }
+    }
+
     fun onEnterAod() {
         val v = view ?: return
         fadeStarted = true

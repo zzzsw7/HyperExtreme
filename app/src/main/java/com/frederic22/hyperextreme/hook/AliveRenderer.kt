@@ -468,11 +468,18 @@ internal object AliveRenderer {
                     HookRuntime.log("$TAG 启动失败：${it.javaClass.simpleName}: ${it.message}")
                     stopInternal("启动失败")
                 }
+            // 2026-12-07（上游 1102024）：Alive 起了 ⇒ 让桌面熄屏联动通道立刻生效
+            // （`refresh()` 会主动跑一次 `updateDozeAfterScreenOffWhenInteractive`）。
+            if (runningKey != null) runCatching { AliveDesktopAod.refresh() }
         }
     }
 
     fun stop() {
-        handler?.post { stopInternal("外部关闭") }
+        handler?.post {
+            stopInternal("外部关闭")
+            // 2026-12-07（上游 1102024）：Alive 停了 ⇒ 立刻还原系统原版桌面熄屏路径。
+            runCatching { AliveDesktopAod.refresh() }
+        }
     }
 
     private fun ensureHandler(): Handler {
@@ -487,9 +494,18 @@ internal object AliveRenderer {
         appCtx = ctx.applicationContext ?: ctx
         // Choreographer 绑定**当前线程**的 Looper —— 这里已经在 GL 线程上（start 是 post 进来的）
         choreographer = runCatching { Choreographer.getInstance() }.getOrNull()
+        // 2026-12-07（上游 1102021）：尺寸优先取 `Display.Mode` 的**物理**宽高。
+        // `Resources.getSystem().displayMetrics` 在 SystemUI 重启后会残留上一次的横屏 metrics
+        // （真机：SystemUI 重启后按横屏建 buffer，锁屏份整个被拉伸）。
+        val modeSize = runCatching {
+            val dmSvc = appCtx?.getSystemService(Context.DISPLAY_SERVICE)
+                as? android.hardware.display.DisplayManager
+            dmSvc?.getDisplay(android.view.Display.DEFAULT_DISPLAY)?.mode
+                ?.let { it.physicalWidth to it.physicalHeight }
+        }.getOrNull()
         val dm = android.content.res.Resources.getSystem().displayMetrics
-        screenW = dm.widthPixels
-        screenH = dm.heightPixels
+        screenW = modeSize?.first?.takeIf { it > 0 } ?: dm.widthPixels
+        screenH = modeSize?.second?.takeIf { it > 0 } ?: dm.heightPixels
         expandedScale = AliveGlCore.expandedScale(screenW, screenH)
         // 息屏样式：走属性（SystemUI 进程读不到模块私有目录的 meta.json）
         aodStyle = HookRuntime.systemProperty(AliveFlag.PROP_STYLE)?.toIntOrNull() ?: 0
@@ -1255,7 +1271,11 @@ internal object AliveRenderer {
                     //    就来了一条 `scrim=KEYGUARD ⇒ 回锁屏` ⇒ 这里把球**又弹回锁屏全屏**
                     //    （tr=0 1000ms），下一帧再重新收球。
                     //    物理判据：屏幕不亮就还在 AOD，KEYGUARD 只是过渡态，别改态。
-                    if (!screenOn()) return@post
+                    // 2026-12-07（上游 1102021）：判据扩成「屏幕不亮 **或** 已进入灭屏流程」。
+                    // 桌面按电源那一瞬，`scrim=KEYGUARD` 常比 `doWallpaperBlackAnim` 早几毫秒到达，
+                    // 而那时屏幕还没真正灭 ⇒ 只看 `screenOn()` 挡不住 ⇒ 走 `forceBackToLock()`，
+                    // 把「桌面进 AOD（tr=3）」劫持成「锁屏进 AOD（tr=1）」。
+                    if (!screenOn() || AliveSleepGuard.isGoingToSleep()) return@post
                     // 2026-11-23：条件从「只在 AOD」放宽到「当前不在锁屏份」——
                     // 锁屏角标进相机再退出时，scrim 先报过 UNLOCKED（切到桌面份 mode=2），
                     // 退出只回一条 KEYGUARD，旧条件 `aodActive || mode == 0` 不成立 ⇒

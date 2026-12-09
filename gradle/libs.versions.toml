@@ -3,10 +3,13 @@ agp = "9.4.1"
 kotlin = "2.4.20"
 compose-multiplatform = "1.13.0-rc01"
 androidx-activity = "1.13.0"
+# 0.9.5-rc05（2026-12-09，上游 1109002）：在 rc04（blur 采样边界 ×5 / glass shader 坐标对齐 ×2 /
+#   按主题区分按压强度 / easings）之上继续修。⚠️ 只升 miuix：Kotlin 2.4.20 / AGP 9.4.1 / Gradle 9.6.1
+#   都不动（上游实测 2.4.20 能直接消费 2.5.0 编的 metadata）。
 # 0.9.5-rc03（2026-11-30）：修 `GlassIconButton` 漏传 interactionSource（82736322）⇒ 自带按压反馈恢复。
 # ⚠️ rc03 删除了 miuix-icons / miuix-glass-icons（breaking）⇒ 图标改为本地 `ui/icons/` 提取，不再依赖图标库。
 # compose-multiplatform 仍是 1.13.0-rc01（未变）。
-miuix = "0.9.5-rc03"
+miuix = "0.9.5-rc05"
 # ONNX Runtime **完整版**（支持 .onnx 与 .ort）：mobile minimal build 缺 ConvInteger /
 # 一堆 custom op，实测跑不动 DA V2 int8，2026-10-22 按用户要求退回完整版。
 onnxruntime-android = "1.31.0"

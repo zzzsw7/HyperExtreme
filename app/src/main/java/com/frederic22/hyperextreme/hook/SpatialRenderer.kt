@@ -639,6 +639,10 @@ internal object SpatialRenderer {
     private const val AOD_ANIM_MS = 300L
     private const val AOD_STEP_MS = 16L
 
+    /** 恢复驱动的重试间隔与次数（上游 1102019：300ms × 10，覆盖亮屏后 `screenOn()` 的翻转延迟）。 */
+    private const val DRIVE_RETRY_MS = 300L
+    private const val DRIVE_RETRIES = 10
+
     /**
      * 冻结超时：**灭屏时所有 surface 都不可见，`eglSwapBuffers` 会阻塞**，
      * 于是淡出 runnable 卡在补帧里、解冻那行永远执行不到
@@ -883,6 +887,10 @@ internal object SpatialRenderer {
                 "SPATIAL AOD 退出：亮度复位 + 解冻（aodDim=${"%.2f".format(aodDim)} " +
                     "dimTick=${dimTick != null} transFrozen=$transitionFrozen）",
             )
+            // 2026-12-06（上游 1102019）：退出 AOD 末尾补一次「恢复驱动」兜底。
+            // 从应用灭屏时 `fgPaused=true`，上面的 `refreshSensor` 会被跳过，而亮屏广播
+            // 那条路也可能被闸门状态卡住 ⇒ 不补这一脚传感器就永久冻着（真机复现）。
+            resumeDrive("退出AOD")
         }
     }
 
@@ -2086,6 +2094,10 @@ internal object SpatialRenderer {
                     // 亮屏：系统会停掉这条非 wake-up 传感器且不自动恢复 ⇒ 强制重注册；
                     // 但「锁屏档 + 已解锁」时不注册（2026-11-29 抗耗电，见 [GYRO_PERIOD_US]）。
                     refreshSensor("亮屏", c ?: ctx)
+                    // 2026-12-06（上游 1102020）：亮屏也要补一次「恢复驱动」。`refreshSensor`
+                    // 内部会被 `fgPaused` 挡掉，闸门自身在「直接进桌面」时又不产生状态变化
+                    // ⇒ 这里必须主动兜一次（幂等，非 fgPaused 直接早退）。
+                    resumeDrive("亮屏")
                     // 息屏时摘下的层在这里挂回去（2026-11-28），必须在补帧之前。
                     attachLayersAfterAod()
                     // **亮屏当帧补一帧**（2026-11-18）：不补的话，层里停着的是 AOD 那帧
@@ -2168,20 +2180,40 @@ internal object SpatialRenderer {
      * 姿态不重置 —— 陀螺是**积分**出来的，`yaw/pitch` 接着上一帧走，
      * 冻结期间转过的角度会在恢复后自然追上，不会甩。
      */
-    private fun resumeDrive(why: String) {
+    private fun resumeDrive(why: String, retries: Int = DRIVE_RETRIES) {
         val h = handler ?: return
-        h.post {
-            if (runningKey == null || !fgPaused) return@post
-            if (!ForegroundGate.screenOn()) {
+        h.post { resumeDriveLocked(h, why, retries, 0) }
+    }
+
+    /**
+     * 恢复驱动的重试体（2026-12-06 / 上游 1102019 + 1102020）。
+     *
+     * 原来 [resumeDrive] 在 `screenOn()` 为 false 时**一次性放弃**，两个真机 bug 都出在这里：
+     *
+     * ① 「应用前台 → AOD → 锁屏后传感器仍冻结」：从应用灭屏时 `fgPaused=true`（闸门已摘传感器），
+     *    `onExitAod` 的 `refreshSensor` 被 `fgPaused` 跳过，唯一补救是本函数，而它那一刻
+     *    `screenOn()` 还是 false ⇒ `fgPaused` 永远 true。
+     * ② 「关闭 AOD + 黑屏 >10s + 直接进桌面后传感器冻结」：这条路径压根不走 `onExitAod`，
+     *    只剩亮屏广播，而广播里的 `refreshSensor` 同样被 `fgPaused` 挡住；「直接进桌面」
+     *    时 `setState` 不产生变化 ⇒ 闸门也不会补 `resumeDrive`。
+     *
+     * 所以改成 300ms × 10 次重试（幂等：非 `fgPaused` 直接早退，恢复后不再重排）。
+     */
+    private fun resumeDriveLocked(h: Handler, why: String, retries: Int, attempt: Int) {
+        if (runningKey == null || !fgPaused) return
+        if (!ForegroundGate.screenOn()) {
+            if (attempt < retries) {
+                h.postDelayed({ resumeDriveLocked(h, why, retries, attempt + 1) }, DRIVE_RETRY_MS)
+            } else {
                 HookRuntime.log("SPATIAL 恢复驱动跳过（灭屏，交给亮屏广播）")
-                return@post
             }
-            val ctx = HookRuntime.appContext() ?: return@post
-            fgPaused = false
-            if (gravityListener == null) startSensor(ctx)
-            requestDraw(force = true)
-            HookRuntime.log("SPATIAL 恢复驱动（$why，scope=$runningScope）")
+            return
         }
+        val ctx = HookRuntime.appContext() ?: return
+        fgPaused = false
+        if (gravityListener == null) startSensor(ctx)
+        requestDraw(force = true)
+        HookRuntime.log("SPATIAL 恢复驱动（$why，scope=$runningScope）")
     }
 
     private fun startSensor(ctx: Context) {

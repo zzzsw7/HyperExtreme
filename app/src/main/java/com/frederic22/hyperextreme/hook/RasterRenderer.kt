@@ -159,6 +159,10 @@ internal object RasterRenderer {
     /** 给 [RasterOverlay] 的 AGSL 用：与 GL **同一个**压暗值（AOD 时两边必须同步）。 */
     internal fun aodDimValue(): Float = dim
 
+    /** 恢复驱动的重试间隔与次数（上游 1102019：300ms × 10，覆盖亮屏后 `screenOn()` 的翻转延迟）。 */
+    private const val DRIVE_RETRY_MS = 300L
+    private const val DRIVE_RETRIES = 10
+
     private var appCtx: Context? = null
 
     fun isRunning(): Boolean = runningKey != null
@@ -415,6 +419,69 @@ internal object RasterRenderer {
     private val AOD_HOME_MS = 750L
     /** AOD 压暗系数（1 = 原亮度）。**volatile**：景深层 AGSL 在主线程读同一个值。 */
     @Volatile private var dim = 1f
+
+    // ── 压暗渐变（2026-12-06 / 上游 1102017 + 1102018）──
+    //
+    // 原来进 AOD 是 `dim = 1 - black` **硬切**、退出是 `dim = 1f` 硬切，再叠加
+    // `raiseLockedNow` 抬 alpha ⇒ 抬起来的瞬间还是亮帧，观感是
+    // 「硬切压暗 → 亮一下 → 系统过渡压暗」（用户 2026-12-06 反馈，空间那边已经是渐变所以正常）。
+    // 改成 300ms / 16ms 一步，与 `SpatialRenderer.animateDimLocked` 同一口径。
+    private var dimGen = 0
+    private var dimTick: Runnable? = null
+    private const val AOD_DIM_MS = 300L
+    private const val AOD_DIM_STEP_MS = 16L
+
+    /** 作废正在跑的压暗渐变（亮屏 / 退 AOD 时，防止旧目标值把亮度再拉回去）。 */
+    private fun cancelDimAnim() {
+        dimGen++
+        dimTick?.let { handler?.removeCallbacks(it) }
+        dimTick = null
+    }
+
+    /** 压暗渐变：同一时刻只允许一条（进/出 AOD 挨得近时两条 tick 会互相覆盖）。 */
+    private fun animateDim(h: Handler, target: Float, durationMs: Long = AOD_DIM_MS) {
+        cancelDimAnim()
+        val from = dim
+        val tgt = target.coerceIn(0f, 1f)
+        if (kotlin.math.abs(tgt - from) < 0.001f) {
+            applyDim(tgt)
+            return
+        }
+        val gen = dimGen
+        val t0 = SystemClock.elapsedRealtime()
+        val tick = object : Runnable {
+            override fun run() {
+                if (gen != dimGen) return
+                if (runningKey == null) {
+                    dimTick = null
+                    return
+                }
+                val t = ((SystemClock.elapsedRealtime() - t0).toFloat() / durationMs)
+                    .coerceIn(0f, 1f)
+                applyDim(from + (tgt - from) * t)
+                if (t < 1f) h.postDelayed(this, AOD_DIM_STEP_MS) else dimTick = null
+            }
+        }
+        dimTick = tick
+        h.post(tick)
+    }
+
+    /** 落一个压暗值：GL 侧重画，同时让主体层（AGSL）逐帧重录 `uDim`（1102018）。 */
+    private fun applyDim(v: Float) {
+        val d = v.coerceIn(0f, 1f)
+        if (kotlin.math.abs(d - dim) < 1e-4f) return
+        dim = d
+        requestDraw(force = true)
+        subjectRefreshDim()
+    }
+
+    /**
+     * 主体层重录（1102018）：`uDim` 只在 `onDraw` 里读，渐变期间不逐帧重录就会停在
+     * 第一个中间值 —— 退出 AOD 时主体还是暗的（用户 2026-12-06 指出「主体层恢复忘了，空间正常」）。
+     */
+    private fun subjectRefreshDim() {
+        runCatching { if (videoMode) VideoSubjectOverlay.refreshDim() else RasterOverlay.refreshDim() }
+    }
     private var screenReceiver: BroadcastReceiver? = null
     private var resetRun: Runnable? = null
 
@@ -1454,6 +1521,10 @@ internal object RasterRenderer {
                         aodFrozen = false
                         unfreezeTransition()
                         reregisterSensor(c ?: ctx)
+                        // 2026-12-06（上游 1102020）：亮屏再补一次「恢复驱动」。
+                        // `reregisterSensor` 会被 `fgPaused` 挡掉，闸门自身在「直接进桌面」时
+                        // 又不产生状态变化 ⇒ 必须主动兜（幂等，非 fgPaused 直接早退）。
+                        resumeDrive("亮屏")
                         // 灭屏期间不 swap，画面停在旧帧 ⇒ 亮屏后强制补一帧。
                         forceDraw()
                     }
@@ -1528,20 +1599,38 @@ internal object RasterRenderer {
     }
 
     /** 恢复驱动：重新注册并补一帧（`lastGyroAt = 0` ⇒ 首帧按默认 dt，不会拿巨大 dt 积分）。 */
-    private fun resumeDrive(why: String) {
+    private fun resumeDrive(why: String, retries: Int = DRIVE_RETRIES) {
         val h = handler ?: return
-        h.post {
-            if (runningKey == null || !fgPaused) return@post
-            if (!ForegroundGate.screenOn()) {
+        h.post { resumeDriveLocked(h, why, retries, 0) }
+    }
+
+    /**
+     * 恢复驱动的重试体（2026-12-06 / 上游 1102019 + 1102020）。
+     *
+     * 原来在 `screenOn()` 为 false 时**一次性放弃**，两个真机 bug 都出在这里：
+     * ① 「应用前台 → AOD → 锁屏后传感器仍冻结」：从应用灭屏时 `fgPaused=true`，
+     *    `onExitAod` 的 `reregisterSensor` 被 `fgPaused` 跳过，唯一补救是本函数，
+     *    而它那一刻 `screenOn()` 还是 false ⇒ `fgPaused` 永远 true。
+     * ② 「关闭 AOD + 黑屏 >10s + 直接进桌面」：这条路径不走 `onExitAod`，只剩亮屏广播，
+     *    而广播里的 `reregisterSensor` 同样被 `fgPaused` 挡住 ⇒ 传感器再也不注册。
+     *
+     * 改成 300ms × 10 次重试（幂等：非 `fgPaused` 直接早退）。
+     */
+    private fun resumeDriveLocked(h: Handler, why: String, retries: Int, attempt: Int) {
+        if (runningKey == null || !fgPaused) return
+        if (!ForegroundGate.screenOn()) {
+            if (attempt < retries) {
+                h.postDelayed({ resumeDriveLocked(h, why, retries, attempt + 1) }, DRIVE_RETRY_MS)
+            } else {
                 HookRuntime.log("RASTER 恢复驱动跳过（灭屏，交给亮屏广播）")
-                return@post
             }
-            val ctx = appCtx ?: HookRuntime.appContext() ?: return@post
-            fgPaused = false
-            if (sensorListener == null) startSensor(ctx)
-            forceDraw()
-            HookRuntime.log("RASTER 恢复驱动（$why，scope=$runningScope）")
+            return
         }
+        val ctx = appCtx ?: HookRuntime.appContext() ?: return
+        fgPaused = false
+        if (sensorListener == null) startSensor(ctx)
+        forceDraw()
+        HookRuntime.log("RASTER 恢复驱动（$why，scope=$runningScope）")
     }
 
     /**
@@ -1583,10 +1672,12 @@ internal object RasterRenderer {
             aodActive = true
             // 进 AOD 只画锁屏份（桌面 leash 不可见），把解锁镜像关掉
             mirrorToDesk = false
-            dim = (1f - black.coerceIn(0f, 1f))
+            val h = handler ?: return@post
+            val target = 1f - black.coerceIn(0f, 1f)
+            animateDim(h, target)
             // 诊断（2026-11-07）：自定义 AOD 下 black=1.0 ⇒ dim=0（全黑），最容易暴露「不恢复」。
             HookRuntime.log(
-                "RASTER AOD 进入 black=${"%.2f".format(black)} dim=${"%.2f".format(dim)} " +
+                "RASTER AOD 进入 black=${"%.2f".format(black)} dim→${"%.2f".format(target)} " +
                     "frozen=$aodFrozen transFrozen=$transitionFrozen",
             )
             // **AOD 第一帧就要可见**（v1.20.5）：进 AOD 可能紧跟在一次解锁淡出之后
@@ -1692,7 +1783,8 @@ internal object RasterRenderer {
             cancelAodHoming()
             aodFrozen = false
             unfreezeTransition()
-            dim = 1f
+            val h = handler ?: return@post
+            animateDim(h, 1f)
             // 诊断（2026-11-07）：确认退出回调真的到过、以及当时的冻结状态。
             HookRuntime.log(
                 "RASTER AOD 退出 dim→1.00 frozen=$aodFrozen " +
@@ -1709,6 +1801,9 @@ internal object RasterRenderer {
             // 放在 forceDraw 之前：写完 alpha 再补帧，一帧到位。
             raiseLockedNow("退出 AOD")
             forceDraw()
+            // 2026-12-06（上游 1102019）：退出 AOD 末尾补一次「恢复驱动」兜底 ——
+            // 从应用灭屏时 `fgPaused=true`，上面的 `reregisterSensor` 会被跳过。
+            resumeDrive("退出AOD")
             fullAod = false
         }
     }
