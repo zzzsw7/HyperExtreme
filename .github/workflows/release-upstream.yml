@@ -7,7 +7,8 @@ name: Release on upstream release
 # 都指向自己；两个源都在这一步一起更新。
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    # 避开整点高峰：GitHub 的 schedule 在 :00 拥堵时经常延后 20~40 分钟甚至跳过。
+    - cron: '17 */3 * * *'
   workflow_dispatch:
   # 人手动把冲突解好推上来时，也立刻跑一轮（正文里记着 upstream: <tag>，发过的会跳过）。
   # 工作流自己推合并提交时带 [skip ci]，不会自己触发自己。
@@ -44,10 +45,14 @@ jobs:
           # 上游版本名（去掉末尾的 (code)）
           NAME=$(printf '%s' "$TAG" | sed 's/([0-9]*)$//')
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          # 是否已经为这个上游 tag 发过版：看 release 正文里的 upstream: 行。
+          # 上游这个 tag 指向的 commit：上游删了 release 再重发同名 tag 时（1109004 这种情况
+          # 完全可能），只比对 tag 名会永远跳过。所以去重键 = tag + commit。
+          USHA=$(gh api "repos/22Frederic/HyperExtreme/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null || true)
+          echo "sha=$USHA" >> "$GITHUB_OUTPUT"
+          # 是否已经为这个上游 tag + commit 发过版：看 release 正文里的 upstream: 行。
           SEEN=0
           if [ -n "$TAG" ] && gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
-               --jq '.[].body // ""' | grep -qxF "upstream: $TAG"; then
+               --jq '.[].body // ""' | grep -qxF "upstream: $TAG${USHA:+ @${USHA:0:8}}"; then
             SEEN=1
           fi
           if [ -z "$TAG" ] || [ "$SEEN" = "1" ]; then
@@ -97,11 +102,13 @@ jobs:
           # 上游改了 .github/workflows 时，工作流里的 App token 没有 workflows 权限，push 会被
           # 拒（refusing to allow a GitHub App to create or update workflow ...），整轮就白跑了。
           # 本仓库的流水线是自己的版本，遇到这种情况保留本仓库的，只把合并推上去。
-          if [ -n "$(git diff --name-only "origin/${GITHUB_REF_NAME}" HEAD -- .github/workflows)" ]; then
-            echo "上游改动了 .github/workflows，保留本仓库的版本："
-            git diff --name-only "origin/${GITHUB_REF_NAME}" HEAD -- .github/workflows
-            rm -rf .github/workflows
-            git checkout "origin/${GITHUB_REF_NAME}" -- .github/workflows
+          # ⚠️ **无条件**恢复本仓库的 workflows，不看 diff：上游可能只是改了 workflow 的
+          # 内容而我们恰好也有改动，那时 `git diff origin/... HEAD` 会因为"两边一样"而为空，
+          # 但 push 仍会被拒（App token 没有 workflows 权限），整轮静默失败。
+          rm -rf .github/workflows
+          git checkout "origin/${GITHUB_REF_NAME}" -- .github/workflows
+          if [ -n "$(git status --porcelain .github/workflows)" ]; then
+            echo "已把 .github/workflows 恢复成本仓库版本"
             git add -A .github/workflows
             git commit --amend --no-edit
           fi
@@ -172,13 +179,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM: ${{ steps.upstream.outputs.tag }}
+          USHA: ${{ steps.upstream.outputs.sha }}
         run: |
           # tag 里必须带 (versionCode)：模块的更新检查就是从 tag 末尾解析它的。
           RTAG="$VNAME($VCODE)"
           RTAG="${RTAG// /-}"
           if gh release view "$RTAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then exit 0; fi
           {
-            echo "upstream: $UPSTREAM"
+            echo "upstream: $UPSTREAM${USHA:+ @${USHA:0:8}}"
             echo
             echo "Built by this fork from upstream $UPSTREAM."
             echo "versionCode: $VCODE"
@@ -190,3 +198,35 @@ jobs:
             --title "$VNAME" \
             --notes-file notes.md \
             out/*.apk
+
+      # 失败通知（2026-12-11 加）：流水线跑在 zzzsw7 的仓库上，失败只体现在 Actions 页面，
+      对本人是静默的。这里在任一步失败时推一条消息。
+      #
+      # 支持两种通道，都只需要仓库 Secret（Settings → Secrets → Actions）：
+      #   BARK_URL   例：https://api.day.app/你的key
+      #   TG_TOKEN + TG_CHAT_ID   例：123456:ABC... 与 你的 chat id
+      # 两个都没配时什么也不做（不会让 workflow 变成失败）。
+      - name: Notify failure
+        if: failure()
+        env:
+          BARK_URL: ${{ secrets.BARK_URL }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          REPO="${{ github.repository }}"
+          TITLE="[失败] $(basename "$REPO") 自动发版"
+          BODY="上游合并或构建失败，需要人工看日志。\n${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          sent=0
+          if [ -n "$BARK_URL" ]; then
+            # Bark：标题/正文都放 path 里，注意 URL 编码
+            curl -sS --max-time 15 -G "$BARK_URL" \
+              --data-urlencode "title=$TITLE" \
+              --data-urlencode "body=$BODY" \
+              --data-urlencode "group=HyperModules" > /dev/null && sent=1
+          fi
+          if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
+            curl -sS --max-time 15 "https://api.telegram.org/bot$TG_TOKEN/sendMessage" \
+              -d "chat_id=$TG_CHAT_ID" \
+              --data-urlencode "text=$TITLE\n$BODY" > /dev/null && sent=1
+          fi
+          echo "notified=$sent"
