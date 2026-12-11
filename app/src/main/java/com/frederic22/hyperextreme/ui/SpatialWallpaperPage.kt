@@ -128,6 +128,29 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     // 生效时机与上面的「生效范围」一样 —— 生效中改只记下来，下一次替换才随属性一起推。
     var lockDepthChoice by remember { mutableStateOf(prefs.spatialLockDepth) }
 
+    // 「位移幅度」（度）与「边缘融合」（阈值）：2026-11-14 从编译期常量改成可调。
+    // 都是**拖动即生效** —— 渲染器每帧读属性（500ms 缓存），不需要重新应用壁纸。
+    var panDeg by remember { mutableFloatStateOf(prefs.spatialPanDeg) }
+    var edgeFusion by remember { mutableFloatStateOf(prefs.spatialEdgeFusion) }
+    // 「iOS 立体感」（2026-11-14）：主体刚性 + 背景慢跟随 + 主体投影。
+    var iosMode by remember { mutableStateOf(prefs.spatialIosMode) }
+
+    /** 把当前三个调参值推给渲染器（生效中才有意义）。 */
+    fun pushTuning() {
+        val key = prefs.spatialKey
+        if (!prefs.spatialActive || key.isEmpty()) return
+        com.frederic22.hyperextreme.data.SpatialFlag.push(
+            true,
+            key,
+            prefs.spatialScope,
+            prefs.spatialLockDepth,
+            SpatialCrop.encodeProp(SpatialCrop.read(ctx, key)),
+            panDeg,
+            edgeFusion,
+            iosMode,
+        )
+    }
+
     // 缓存二次确认：命中缓存后记下「哪个哈希 + 窗口截止时间」，10s 内再点才覆盖重算。
     var confirmKey by remember { mutableStateOf<String?>(null) }
     var confirmUntil by remember { mutableStateOf(0L) }
@@ -860,6 +883,46 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     val value = SpatialDepth.SHORT_SIDES[index]
                     shortSide = value
                     prefs.setSpatialShortSide(value)
+                },
+            )
+            // 「位移幅度」：主体与背景的相对位移。调小 ⇒ 轮廓撕裂带变窄，形变感下降。
+            // 2026-11-14 晚（用户定）：量程 **0.1°–10°、步进 0.1°**，默认 1.4°（= 老编译期常量 1.394°）。
+            // 大角度不再有硬限 —— 几何安全边距会跟着幅度抬（画面会略微放大）。
+            ParallaxSliderRow(
+                title = "位移幅度",
+                text = String.format(java.util.Locale.US, "%.1f°", panDeg),
+                value = panDeg,
+                range = MaskPrefs.SPATIAL_PAN_DEG_MIN..MaskPrefs.SPATIAL_PAN_DEG_MAX,
+                steps = 98,   // 0.1..10，每 0.1 一档 ⇒ 100 个值 / 98 个中间档
+                onValueChange = { panDeg = it },
+                onFinished = {
+                    prefs.setSpatialPanDeg(panDeg)
+                    pushTuning()
+                },
+            )
+            // 「边缘融合」：调大 ⇒ 轮廓过渡更软、撕裂感更弱，但立体感略降。
+            ParallaxSliderRow(
+                title = "边缘融合",
+                text = String.format(java.util.Locale.US, "%.2f", edgeFusion),
+                value = edgeFusion,
+                range = MaskPrefs.SPATIAL_DK_MIN..MaskPrefs.SPATIAL_DK_MAX,
+                steps = 13,
+                onValueChange = { edgeFusion = it },
+                onFinished = {
+                    prefs.setSpatialEdgeFusion(edgeFusion)
+                    pushTuning()
+                },
+            )
+            // 「iOS 立体感」（2026-11-14）：主体整块移动、背景慢跟随、主体带投影。
+            // 关 = 原来的两层逐像素位移，可以来回切换对比。
+            SwitchRow(
+                title = "iOS 立体感",
+                summary = "主体整块移动、背景轻微跟随，主体下方带一层投影",
+                checked = iosMode,
+                onCheckedChange = {
+                    iosMode = it
+                    prefs.setSpatialIosMode(it)
+                    pushTuning()
                 },
             )
             // 「空间壁纸生效范围」（2026-10-28 用户要求，**排在「清除所有空间壁纸及缓存」上面**）：
