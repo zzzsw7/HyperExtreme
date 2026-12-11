@@ -200,7 +200,7 @@ jobs:
             out/*.apk
 
       # 失败通知（2026-12-11 加）：流水线跑在 zzzsw7 的仓库上，失败只体现在 Actions 页面，
-      对本人是静默的。这里在任一步失败时推一条消息。
+      # 对本人是静默的。这里在任一步失败时推一条消息。
       #
       # 支持两种通道，都只需要仓库 Secret（Settings → Secrets → Actions）：
       #   BARK_URL   例：https://api.day.app/你的key
