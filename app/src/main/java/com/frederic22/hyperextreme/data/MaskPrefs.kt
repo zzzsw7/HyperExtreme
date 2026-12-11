@@ -15,8 +15,6 @@ class MaskPrefs(context: Context) {
     private val prefs: SharedPreferences =
         appContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
-    private val appContext = context.applicationContext
-
     /**
      * 任何设置一保存就发一条广播（2026-11-18）：hook 侧收到后只**这一次**去读 provider，
      * 其余时间用缓存 —— 否则锁屏/解锁路径上的每次求值都会 `call("config")`，
