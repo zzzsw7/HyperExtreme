@@ -51,9 +51,14 @@ jobs:
           echo "sha=$USHA" >> "$GITHUB_OUTPUT"
           # 是否已经为这个上游 tag + commit 发过版：看 release 正文里的 upstream: 行。
           SEEN=0
-          if [ -n "$TAG" ] && gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" \
-               --jq '.[].body // ""' | grep -qxF "upstream: $TAG${USHA:+ @${USHA:0:8}}"; then
-            SEEN=1
+          if [ -n "$TAG" ]; then
+            BODIES=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" --jq '.[].body // ""')
+            # 新格式：upstream: <tag> @<sha8>；旧格式：upstream: <tag>（2026-12-11 前的 release）。
+            # 两种都算「发过了」，否则同名 tag 会去 gh release create 撞 already exists。
+            if printf '%s\n' "$BODIES" | grep -qxF "upstream: $TAG${USHA:+ @${USHA:0:8}}" \
+               || printf '%s\n' "$BODIES" | grep -qxF "upstream: $TAG"; then
+              SEEN=1
+            fi
           fi
           if [ -z "$TAG" ] || [ "$SEEN" = "1" ]; then
             echo "skip=1" >> "$GITHUB_OUTPUT"
