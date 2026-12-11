@@ -31,6 +31,21 @@ jobs:
         with:
           fetch-depth: 0
 
+      # 强制发版开关（2026-12-11 加）：把 ci/FORCE_RELEASE 里的内容当成"这一版必须再发一次"。
+      # 令牌只在**本次提交**里有效 —— 发完之后 workflow 会把它清空并推回，避免每轮都重发。
+      # 用它的原因：fork 侧的改动（比如恢复的调参 UI）不会改变上游 tag，
+      # 靠 tag+sha 去重会永远跳过，而 App token 没有 actions:write 权限、无法手动 dispatch。
+      - name: Read force-release token
+        id: force
+        run: |
+          if [ -f ci/FORCE_RELEASE ]; then
+            TOKEN=$(tr -d ' \n\r\t' < ci/FORCE_RELEASE)
+          else
+            TOKEN=""
+          fi
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+          echo "force token: [${TOKEN}]"
+
       - name: Find upstream release
         id: upstream
         env:
@@ -60,7 +75,15 @@ jobs:
               SEEN=1
             fi
           fi
-          if [ -z "$TAG" ] || [ "$SEEN" = "1" ]; then
+          # 强制发版令牌存在时不跳过（哪怕上游 tag 已发过）。
+          if [ -n "${{ steps.force.outputs.token }}" ]; then
+            echo "force-release 令牌存在，忽略去重"
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          elif [ -z "$TAG" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          elif [ "$SEEN" = "1" ]; then
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          elif gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "skip=1" >> "$GITHUB_OUTPUT"
           else
             echo "skip=0" >> "$GITHUB_OUTPUT"
@@ -116,6 +139,11 @@ jobs:
             echo "已把 .github/workflows 恢复成本仓库版本"
             git add -A .github/workflows
             git commit --amend --no-edit
+          fi
+          # 令牌是一次性的：清空后随合并结果一起推回，下一轮就不会再强制发版。
+          if [ -f ci/FORCE_RELEASE ]; then
+            : > ci/FORCE_RELEASE
+            git add ci/FORCE_RELEASE
           fi
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
