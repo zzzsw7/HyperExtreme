@@ -20,7 +20,10 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.view.Surface
 import com.frederic22.hyperextreme.data.AliveFlag
+import com.frederic22.hyperextreme.data.AliveCrop
+import com.frederic22.hyperextreme.data.AliveDesktopBlur
 import com.frederic22.hyperextreme.data.AliveStore
+import com.frederic22.hyperextreme.spatial.SpatialCrop
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.SpatialFlag
 import java.io.File
@@ -168,6 +171,7 @@ internal object AliveRenderer {
         var eglSurface: EGLSurface? = null,
     )
 
+    private val wallpaperLayers = WallpaperLayerCleanup("ALIVE")
     private val mounts = ArrayList<Mount>(2)
     private var display: EGLDisplay? = null
     private var context: EGLContext? = null
@@ -187,6 +191,7 @@ internal object AliveRenderer {
      * 留光有自己的换层流程（还要重画遮罩帧），不参与。
      */
     private var mirrorToDesk = false
+    private var syncDeskAfterAodExit = false
 
     /** AOD 转场结束后收起桌面份（关闭 [mirrorToDesk]）的定时任务，便于中断。 */
     private var aodMirrorOff: Runnable? = null
@@ -296,7 +301,7 @@ internal object AliveRenderer {
     // ───────────────────────────── 状态 ─────────────────────────────
 
     /** 当前态：0 AOD / 1 锁屏 / 2 桌面。 */
-    private var mode = 1
+    @Volatile private var mode = 1
 
     private val lens = AliveGlCore.LensState()
     private val fromState = AliveGlCore.LensState()
@@ -395,7 +400,7 @@ internal object AliveRenderer {
      * `切态 → 1（tr=5）` 把 `mode` 拉回 1，而画面一直是桌面份）。
      * 进 AOD 的起点必须按**画面**判，不能按猜测判。
      */
-    private var deskShown = false
+    @Volatile private var deskShown = false
 
     /** 锁屏份的 alpha（**只**代表 `lockScs()` 那一组）。 */
     private var currentAlpha = 1f
@@ -451,18 +456,25 @@ internal object AliveRenderer {
     private var swapErr = 0
     private var slowLogged = 0
 
-    fun isRunning(): Boolean = runningKey != null
+    fun isRunning(): Boolean = runningKey != null && wallpaperLayers.acceptingLayers
+
+    /** 和 enterAodInternal 使用相同的桌面起点，包含 AOD 正在展开回桌面的阶段。 */
+    internal fun isDesktopAodOrigin(): Boolean = deskShown || mode == 2
 
     // ───────────────────────────── 启动 ─────────────────────────────
 
+    @Synchronized
     fun start(ctx: Context, key: String, scope: Int) {
         val h = ensureHandler()
         // 样式也算「启动参数」：它只在 `startInternal` 里读一次属性，
         // 变了就必须重建（否则切了样式还在画上一种，2026-11-09 真机）。
         val wantStyle = HookRuntime.systemProperty(AliveFlag.PROP_STYLE)?.toIntOrNull() ?: 0
+        val request = wallpaperLayers.requestStart()
         h.post {
+            if (!wallpaperLayers.isLatest(request)) return@post
             if (runningKey == key && runningScope == scope && aodStyle == wantStyle) return@post
             if (runningKey != null) stopInternal("重启")
+            if (!wallpaperLayers.begin(request)) return@post
             runCatching { startInternal(ctx, key, scope) }
                 .onFailure {
                     HookRuntime.log("$TAG 启动失败：${it.javaClass.simpleName}: ${it.message}")
@@ -471,7 +483,11 @@ internal object AliveRenderer {
         }
     }
 
+    @Synchronized
     fun stop() {
+        wallpaperLayers.cancel()
+        AliveAodWallpaperBridge.setSources(null, null)
+        AliveOverlay.onDisabled()
         handler?.post { stopInternal("外部关闭") }
     }
 
@@ -487,9 +503,12 @@ internal object AliveRenderer {
         appCtx = ctx.applicationContext ?: ctx
         // Choreographer 绑定**当前线程**的 Looper —— 这里已经在 GL 线程上（start 是 post 进来的）
         choreographer = runCatching { Choreographer.getInstance() }.getOrNull()
-        val dm = android.content.res.Resources.getSystem().displayMetrics
-        screenW = dm.widthPixels
-        screenH = dm.heightPixels
+        // **优先用 Display.Mode 的物理分辨率**（2026-12-07，移植自 CikeSeven fork `1f90ffd`）：
+        // SystemUI 重启时 `displayMetrics` 可能残留横屏值，按它建 buffer 会导致 Alive 画面错位。
+        val screenSize = AliveCrop.screenSize(ctx)
+        screenW = screenSize.width
+        screenH = screenSize.height
+        goingToSleepAt = 0L
         expandedScale = AliveGlCore.expandedScale(screenW, screenH)
         // 息屏样式：走属性（SystemUI 进程读不到模块私有目录的 meta.json）
         aodStyle = HookRuntime.systemProperty(AliveFlag.PROP_STYLE)?.toIntOrNull() ?: 0
@@ -508,11 +527,15 @@ internal object AliveRenderer {
         }
 
         // 一、读图（走 provider —— SystemUI 进程看不到模块私有目录）
-        // 2026-11-08：锁屏 / 桌面是**两张图**；桌面缺失或「桌面与锁屏一致」时只用锁屏那张。
-        val lockBmp = loadBitmap(ctx, key, "lock", screenW * 2)
+        val framing = AliveCrop.readApplied(ctx, key)
+        val lockBmp = loadBitmap(ctx, key, "lock", screenW * 2, framing.lock)
         check(lockBmp != null) { "锁屏图读不出来（key=$key）" }
         photoAspect = lockBmp.width.toFloat() / lockBmp.height
-        val deskBmp = loadBitmap(ctx, key, "desk", screenW * 2)
+        val shareFrame = framing.followLock && framing.lock == framing.desktop && !framing.desktopBlur
+        val deskBmp = if (shareFrame) null else loadBitmap(
+            ctx, key, "desk", screenW * 2, framing.desktop,
+            blurRadius = if (framing.desktopBlur) AodBlur.maxRadiusPx() else 0,
+        )
         sameLayer = deskBmp == null
         if (deskBmp != null) {
             deskAspect = deskBmp.width.toFloat() / deskBmp.height
@@ -557,6 +580,7 @@ internal object AliveRenderer {
                 .setName(name)
                 .setBufferSize(screenW, screenH)
                 .build()
+            wallpaperLayers.track(sc)
             val surface = Surface(sc)
             val es = EGL14.eglCreateWindowSurface(
                 display, eglConfig, surface, intArrayOf(EGL14.EGL_NONE), 0,
@@ -684,12 +708,6 @@ internal object AliveRenderer {
         // MC 封面在锁屏上时**照样启动**，只是以「让路态」上屏（v1.22.105）：
         // 从前是直接 `stopInternal`，代价是解锁到桌面那一下没有桌面份 ⇒ 跳系统原壁纸。
         // 现在锁屏份 alpha=0（锁屏上露出 MC 的封面）、桌面份保持 1，解锁时直接可用。
-        AliveFlag.pushRendering(true)
-        scheduleFrame()
-        HookRuntime.log(
-            "$TAG 渲染器已启动：key=$key scope=$scope 屏幕 ${screenW}×$screenH " +
-                "expanded=${"%.2f".format(expandedScale)}",
-        )
         // **不再从 0 淡入**（v1.22.100）：挂载不设 alpha（新建 SC = 1），这里按显示态
         // 一次性把两份设到位。`fadeBothTo` 的 `deskFrom` 是从 `showingDesktop` **推算**的，
         // 桌面态启动时推算值与目标相同 ⇒ 旧写法直接早退、桌面份就永远停在 0。
@@ -711,13 +729,24 @@ internal object AliveRenderer {
             musicYielded = true
             applyAlphaBoth(0f, 1f)
             HookRuntime.log("$TAG 启动时 MC 封面已在锁屏上 ⇒ 以让路态启动（锁屏份 0 / 桌面份 1）")
+        } else if (showingDesktop) {
+            // 刚应用时也备好锁屏份，覆盖系统先显示锁屏 leash 到 Alive 进入 AOD 的间隔。
+            prepareLockForAod()
         }
+        AliveFlag.pushRendering(true)
+        scheduleFrame()
+        HookRuntime.log(
+            "$TAG 渲染器已启动：key=$key scope=$scope 屏幕 ${screenW}×$screenH " +
+                "expanded=${"%.2f".format(expandedScale)}",
+        )
         // **景深主体必须在启动后主动重算**（v1.22.101）：MC 让路那一下
         // `Coexist.musicCoverOn` 先翻 false、渲染器还没起来 ⇒ `SpatialForegroundHider.handle()`
         // 走「旧链」把 `keyguard_foreground_layer` 压成 INVISIBLE / 摘掉系统主体；
         // 这里不补一刀，景深就一直不回来（用户：「三者恢复时我们的景深都没恢复」）。
         runCatching { SpatialForegroundHider.refresh() }
-    }
+            // 通知系统侧刷新 dozeAfterScreenOff：桌面熄屏立刻按新开关生效（2026-12-07）。
+        runCatching { AliveDesktopAod.refresh() }
+}
 
     // ───────────────────────────── 挂载（与光栅逐条同构）─────────────────────────────
 
@@ -782,27 +811,34 @@ internal object AliveRenderer {
                 HookRuntime.log("$TAG 挂载失败：${it.javaClass.simpleName}: ${it.message}")
             }
         }
-        runCatching { txClass.getMethod("apply").invoke(tx) }
+        wallpaperLayers.mount(tx as android.view.SurfaceControl.Transaction)
 
         if (kept.size != mounts.size && kept.isNotEmpty()) {
             val drop = mounts.filter { it !in kept }
+            wallpaperLayers.discard(drop.map { it.sc })
             runCatching {
-                val tx2 = txClass.getConstructor().newInstance()
-                val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
                 for (m in drop) {
-                    runCatching { remove.invoke(tx2, m.sc) }
                     runCatching { m.surface.release() }
                     display?.let { d ->
                         m.eglSurface?.let { es -> runCatching { EGL14.eglDestroySurface(d, es) } }
                     }
                     m.eglSurface = null
                 }
-                txClass.getMethod("apply").invoke(tx2)
             }
             mounts.clear()
             mounts.addAll(kept)
         }
         check(kept.isNotEmpty()) { "全部目标挂载失败（scope=$scope）" }
+        if (!sharedLeash && leashes[true] != null && leashes[false] != null && kept.size == 2) {
+            wallpaperLayers.whileActive {
+                AliveAodWallpaperBridge.setSources(
+                    kept.first { it.locked }.sc,
+                    kept.first { !it.locked }.sc,
+                )
+            }
+        } else {
+            AliveAodWallpaperBridge.setSources(null, null)
+        }
         // 记下这次挂到的 leash 签名，供事件驱动自检比对（2026-11-14）
         // ⚠️ 与 `probeLeashSig()` **同一口径**：去掉 `/@0x…`（identityHashCode），
         // 否则这里记一次、探针算一次，两次的 Java 对象不同 ⇒ 恒不相等（v1.22.103）。
@@ -825,6 +861,7 @@ internal object AliveRenderer {
                 if (attempt > 0) HookRuntime.log("$TAG 挂载重试成功（第 ${attempt + 1} 次）")
                 return
             } catch (e: IllegalStateException) {
+                if (!wallpaperLayers.acceptingLayers) throw e
                 attempt++
                 if (attempt >= 24) {
                     HookRuntime.log("$TAG 挂载重试耗尽（24 次），判启动失败：${e.message}")
@@ -1228,6 +1265,32 @@ internal object AliveRenderer {
      *
      * @param state `String.valueOf(mState)`，只会用它做 `contains` 判断
      */
+    /**
+     * **系统进入灭屏流程的时间戳**（2026-12-07，移植自 CikeSeven fork `1f90ffd`）。
+     *
+     * 桌面按电源键时 `KCG state=1` 与 `scrim=KEYGUARD` 往往比 `doWallpaperBlackAnim` 早几毫秒
+     * 到达，此时 `PowerManager.isInteractive` 仍为 true ⇒ `onScrimState("KEYGUARD")` 会误走
+     * `forceBackToLock()`，把「桌面进 AOD」覆写成「锁屏进 AOD」。由 [AliveSleepGuard] 的
+     * `onStartedGoingToSleep` 写入、`onStartedWakingUp` 清零；2.5s 后自动过期，防漏清。
+     */
+    @Volatile private var goingToSleepAt = 0L
+
+    private const val SLEEP_GUARD_MS = 2500L
+
+    internal fun onGoingToSleep() {
+        if (runningKey == null) return
+        goingToSleepAt = SystemClock.elapsedRealtime()
+    }
+
+    internal fun onWakingUp() {
+        goingToSleepAt = 0L
+    }
+
+    private fun isGoingToSleep(): Boolean {
+        val at = goingToSleepAt
+        return at > 0L && SystemClock.elapsedRealtime() - at < SLEEP_GUARD_MS
+    }
+
     fun onScrimState(state: String) {
         handler?.post {
             if (runningKey == null) return@post
@@ -1255,7 +1318,9 @@ internal object AliveRenderer {
                     //    就来了一条 `scrim=KEYGUARD ⇒ 回锁屏` ⇒ 这里把球**又弹回锁屏全屏**
                     //    （tr=0 1000ms），下一帧再重新收球。
                     //    物理判据：屏幕不亮就还在 AOD，KEYGUARD 只是过渡态，别改态。
-                    if (!screenOn()) return@post
+                    //    2026-12-07 补：**已进入灭屏流程**（`onStartedGoingToSleep` 之后的 2.5s 内）
+                    //    同样不能改态 —— 桌面熄屏瞬间 scrim=KEYGUARD 常早于 doWallpaperBlackAnim 几毫秒。
+                    if (!screenOn() || isGoingToSleep()) return@post
                     // 2026-11-23：条件从「只在 AOD」放宽到「当前不在锁屏份」——
                     // 锁屏角标进相机再退出时，scrim 先报过 UNLOCKED（切到桌面份 mode=2），
                     // 退出只回一条 KEYGUARD，旧条件 `aodActive || mode == 0` 不成立 ⇒
@@ -1329,6 +1394,8 @@ internal object AliveRenderer {
         fadeTick?.let { handler?.removeCallbacks(it) }
         fadeTick = null
         unlocking = false
+        mirrorToDesk = false
+        syncDeskAfterAodExit = false
         musicFadeTick?.let { handler?.removeCallbacks(it) }
         musicFadeTick = null
         resetAodFlags()
@@ -1376,6 +1443,7 @@ internal object AliveRenderer {
         fadeTick?.let { handler?.removeCallbacks(it) }
         fadeTick = null
         unlocking = false
+        syncDeskAfterAodExit = false
         aodActive = true
         // 进 AOD 要跟小球缩放 ⇒ 必须结束解锁淡出，否则 scale 被 fading 挡住
         runCatching { AliveOverlay.endFade() }
@@ -1385,7 +1453,7 @@ internal object AliveRenderer {
         mirrorToDesk = false
         aodMirrorOff?.let { handler?.removeCallbacks(it) }
         aodMirrorOff = null
-        val fromDesktop = deskShown || mode == 2
+        val fromDesktop = isDesktopAodOrigin()
         showingDesktop = false
         aodFromDesktop = fromDesktop
         if (fromDesktop && mode != 2) {
@@ -1542,6 +1610,7 @@ internal object AliveRenderer {
             aodMirrorOff?.let { handler?.removeCallbacks(it) }
             aodMirrorOff = null
             mirrorToDesk = false
+            syncDeskAfterAodExit = !sharedLeash && deskAlpha > 0.001f && deskScs().isNotEmpty()
             if (abs(currentAlpha - 1f) > 0.001f) applyAlpha(lockScs(), 1f)
             // ⚠️ **不无条件收桌面份 alpha**（2026-11-16）：AOD 退出的转场里系统可能同时
             // 显示两条 leash，收 0 就直接露系统桌面壁纸。桌面份的去留交给
@@ -1719,11 +1788,11 @@ internal object AliveRenderer {
      * 锁屏份 α→0、桌面份 α→1 —— 内容相同，切换无感，不会闪。
      */
     private fun crossFadeOnUnlock(h: Handler) {
-        if (fadeTick != null || unlocking) return
+        if (fadeTick != null || unlocking || (mode == 2 && deskShown)) return
         unlocking = true
-        // **先把桌面份画成当前内容**（2026-11-14）：否则它停在启动时那一帧，
-        // 交叉/抬 alpha 交接时露旧画面。见 [prewarmDesktop]。
-        runCatching { prewarmDesktop() }
+        syncDeskAfterAodExit = false
+        val finishLiuguangExit = aodStyle == AliveStore.STYLE_LIUGUANG && AliveLiuguang.isRunning()
+        val fromAod = mode == 0
         // 景深主体随解锁 0.1s 淡出（与下面的转场同时发生）
         runCatching { AliveOverlay.fadeOutOnUnlock() }
         // **转场期间两份都画、都可见**（2026-11-14 用户定）：系统在解锁那一下会让
@@ -1731,6 +1800,14 @@ internal object AliveRenderer {
         // 两份用同一份 lens/ratio ⇒ 叠加无感。留光同样走这条（用户 2026-11-14 要求）。
         aodMirrorOff?.let { h.removeCallbacks(it) }
         aodMirrorOff = null
+        if (!fromAod && !finishLiuguangExit) {
+            crossFadeFromLock(h)
+            return
+        }
+
+        // 留光已经开始回锁屏时，桌面预热也要沿用正在显示的过渡画面。
+        if (!fromAod) mirrorToDesk = !sharedLeash
+        runCatching { prewarmDesktop() }
         if (!sharedLeash) {
             mirrorToDesk = true
             applyAlpha(deskScs(), 1f)
@@ -1745,7 +1822,7 @@ internal object AliveRenderer {
         //
         // 处理：**改道**——直接把目标改成桌面，让留光那套转场一口气跑完（它的几何/内容目标
         // 本来就是「锁屏/桌面同态」），`ratio` 也延到它跑完才到 100%。
-        if (aodStyle == AliveStore.STYLE_LIUGUANG && AliveLiuguang.isRunning()) {
+        if (finishLiuguangExit) {
             val remain = AliveLiuguang.remainingMs() + 40L
             HookRuntime.log("$TAG 解锁：留光 AOD 转场未完成（剩 ${remain}ms）⇒ 改道桌面")
             changeMode(2, animate = true)
@@ -1787,7 +1864,7 @@ internal object AliveRenderer {
 
         // **AOD 直接进桌面**（2026-11-08）：走 tr=2 的球扩动画（1000ms），
         // 不是 0.25s 交叉 —— 上游 `SceneMotion.lens()` 里 AOD→桌面本来就是独立一档。
-        if (mode == 0) {            // 2026-11-08 用户最终口径：**AOD→桌面保留原来的 1000ms tr=2 球扩**
+        if (fromAod) {            // 2026-11-08 用户最终口径：**AOD→桌面保留原来的 1000ms tr=2 球扩**
             // （只有「锁屏→桌面」用 0.15s 交叉；AOD 这条路球要真的长开）。
             // `blendDuration(2)` 也已经被拉到 1000ms，因此球扩与内容交叉同步。
             //
@@ -1857,69 +1934,67 @@ internal object AliveRenderer {
                 }
                 HookRuntime.log("$TAG 解锁完成（AOD→桌面，换层到桌面份，mode=$mode）")
             }, switchMs)
-            return
         }
+    }
 
-        // 交叉期间不要跑 changeMode 那套 ratio 动画，由这里逐帧直接写
+    private fun crossFadeFromLock(h: Handler) {
+        mirrorToDesk = !sharedLeash && deskScs().isNotEmpty()
+        // 冻结当前混合比例。刚从 AOD 回来时锁屏图可能还没完全铺满。
         ratioDur = 0L
+        val initialRatio = ratio.copyOf()
+        var deskReady = mirrorToDesk && prewarmDesktop()
+        if (deskReady) applyAlpha(deskScs(), 1f)
+        HookRuntime.log("$TAG 锁屏解锁首帧：混合=${initialRatio.joinToString { f(it) }}，桌面已提交=$deskReady")
         val started = SystemClock.elapsedRealtime()
         var frames = 0
         val r = object : Runnable {
             override fun run() {
-                if (runningKey == null) {
+                if (runningKey == null || !wallpaperLayers.acceptingLayers || aodActive) {
                     mirrorToDesk = false
                     fadeTick = null
+                    unlocking = false
                     return
                 }
                 frames++
                 val t = ((SystemClock.elapsedRealtime() - started).toFloat() / CROSS_MS)
                     .coerceIn(0f, 1f)
-                ratio[0] = 0f
-                ratio[1] = 1f - t
-                ratio[2] = t
-                dirty = true
-                forceDraw()
-                if (t < 1f) {
+                ratio[0] = initialRatio[0] * (1f - t)
+                ratio[1] = initialRatio[1] * (1f - t)
+                ratio[2] = initialRatio[2] + (1f - initialRatio[2]) * t
+                if (t >= 1f) {
+                    synchronized(subjLock) {
+                        deskState.copyInto(lens)
+                        animating = false
+                        tracks = null
+                    }
+                }
+                val submitted = drawEveryMount()
+                if (mirrorToDesk && !deskReady && submitted) {
+                    deskReady = true
+                    applyAlpha(deskScs(), 1f)
+                }
+                if (t < 1f || !submitted) {
                     h.postDelayed(this, 16)
                     return
                 }
-                fadeTick = null
+                showingDesktop = true
+                deskShown = true
+                mode = 2
                 fadeDoneAt = SystemClock.elapsedRealtime()
-                // 换层：**留光「先设状态 + 画一帧，再换 alpha」；启航完全保持原样**
-                // （用户 2026-11-09：「影响启航的改动先回退」）。
-                if (aodStyle == AliveStore.STYLE_LIUGUANG) {
-                    showingDesktop = true
-                    deskShown = true
-                    mode = 2
-                    AliveGlCore.stateFor(2, expandedScale).copyInto(lens)
-                    ratio[0] = 0f; ratio[1] = 0f; ratio[2] = 1f
-                    dirty = true
-                    forceDraw()
-                    if (sharedLeash) {
-                        unlocking = false
-                    } else {
-                        swapToDesktopLayer(h) {
-                        mirrorToDesk = false
-                        unlocking = false
-                        // 桌面态：锁屏份也备好（`swapToDesktopLayer` 刚把它压成 0）
-                        prepareLockForAod()
-                    }
-                    }
-                } else {
-                    unlocking = false
-                    if (!sharedLeash) applyAlphaBoth(0f, 1f)
+                val finish = Runnable {
+                    fadeTick = null
                     mirrorToDesk = false
-                    showingDesktop = true
-                    deskShown = true
-                    mode = 2
-                    AliveGlCore.stateFor(2, expandedScale).copyInto(lens)
-                    ratio[0] = 0f; ratio[1] = 0f; ratio[2] = 1f
-                    dirty = true
-                    forceDraw()
-                    // 桌面态：锁屏份也备好（进 AOD 时系统随时可能显示锁屏 leash）
-                    prepareLockForAod()
+                    unlocking = false
+                    HookRuntime.log("$TAG 锁屏解锁换层：终点帧已提交（${CROSS_MS}ms / $frames 帧）")
                 }
-                HookRuntime.log("$TAG 解锁交叉完成（${CROSS_MS}ms / $frames 帧，换层到桌面份）")
+                if (mirrorToDesk) {
+                    // 锁屏层已经是桌面终点帧，保留作进 AOD 的预备帧。
+                    // 系统在切完父层后会隐藏它，期间即使短暂重叠，画面也一致。
+                    fadeTick = finish
+                    h.postDelayed(finish, LAYER_SWAP_MS)
+                } else {
+                    finish.run()
+                }
             }
         }
         fadeTick = r
@@ -2280,10 +2355,19 @@ internal object AliveRenderer {
         val wantLocked = activeMountIsLocked()
         val group = mounts.filter { it.locked == wantLocked }.ifEmpty { mounts }
         for (m in group) drawMount(m)
+        if (syncDeskAfterAodExit && !aodActive && mode == 1 && wantLocked &&
+            !animating && ratioDur == 0L && !AliveLiuguang.isRunning()
+        ) {
+            syncDeskAfterAodExit = false
+            for (m in mounts) if (!m.locked) drawMount(m, forceLockScene = true)
+        }
     }
 
-    private fun drawEveryMount() {
-        for (m in mounts) drawMount(m)
+    private fun drawEveryMount(): Boolean {
+        val now = SystemClock.elapsedRealtime()
+        var submitted = mounts.isNotEmpty()
+        for (m in mounts) if (!drawMount(m, now = now)) submitted = false
+        return submitted
     }
 
     /**
@@ -2306,10 +2390,10 @@ internal object AliveRenderer {
      * 不要在 `drawAllFrames` 里改成"两份都画"——那会回到 2026-11-08 的老问题
      * （每帧两个 pass，交叉只来得及出 1~2 帧）。
      */
-    private fun prewarmDesktop() {
-        if (display == null) return
+    private fun prewarmDesktop(): Boolean {
+        if (display == null) return false
         val desk = mounts.filter { !it.locked }
-        if (desk.isEmpty()) return
+        if (desk.isEmpty()) return false
         val t0 = SystemClock.elapsedRealtime()
         var ok = 0
         for (m in desk) if (drawMount(m)) ok++
@@ -2317,6 +2401,7 @@ internal object AliveRenderer {
             "$TAG 桌面份预热：$ok/${desk.size} 帧，" +
                 "${SystemClock.elapsedRealtime() - t0}ms",
         )
+        return ok == desk.size
     }
 
 
@@ -2378,7 +2463,13 @@ internal object AliveRenderer {
         }
     }
 
-    private fun drawMount(m: Mount, forceDesk: Boolean = false): Boolean {
+    private fun drawMount(
+        m: Mount,
+        forceDesk: Boolean = false,
+        forceLockScene: Boolean = false,
+        now: Long = SystemClock.elapsedRealtime(),
+    ): Boolean {
+        if (!wallpaperLayers.acceptingLayers) return false
         val d = display ?: return false
         val c = context ?: return false
         val es = m.eglSurface ?: return false
@@ -2401,11 +2492,13 @@ internal object AliveRenderer {
         // 已经是桌面态、`ratio` 是 `(0,0,1)` ⇒ 画出来与桌面份逐像素一致。
         val asLocked = when {
             forceDesk -> false
+            forceLockScene -> true
             mirrorToDesk && !aodActive -> true
             else -> m.locked
         }
-        if (!drawScene(asLocked)) return false
-        if (EGL14.eglSwapBuffers(d, es)) {
+        if (!drawScene(asLocked, now)) return false
+        val submitted = EGL14.eglSwapBuffers(d, es)
+        if (submitted) {
             if (m.locked) swapLock++ else swapDesk++
         } else {
             swapErr++
@@ -2415,7 +2508,7 @@ internal object AliveRenderer {
             slowLogged++
             HookRuntime.log("$TAG 绘制慢 ${cost}ms（锁屏 $swapLock / 桌面 $swapDesk / 失败 $swapErr）")
         }
-        return true
+        return submitted
     }
 
     /**
@@ -2579,7 +2672,7 @@ internal object AliveRenderer {
      * @return `false` = 这一帧不该提交（留光的遮罩还没解出来），调用方**不要 swap** ——
      *   让 Surface 停在上一次的完整画面上，等遮罩好了再一起出。
      */
-    private fun drawScene(locked: Boolean): Boolean {
+    private fun drawScene(locked: Boolean, now: Long): Boolean {
         val p = photoT ?: return false
         val a = aodT ?: return false
         val d = deskT
@@ -2599,8 +2692,6 @@ internal object AliveRenderer {
         val recip = screenW.toFloat() / screenH
         // 一帧只取一次时钟：留光的 aod pass 与 blend 必须用**同一个采样时刻**，
         // 两次 `elapsedRealtime()` 差几毫秒就会让相纸和 launcher 的形状错开。
-        val now = SystemClock.elapsedRealtime()
-
         // 1. 两张照片 → 各自的靶（cover 裁剪 + Y 翻转）。照片不会变 ⇒ 只做一次。
         if (needCopy) {
             copyTo(p, photoTex, photoAspect)
@@ -3042,7 +3133,14 @@ internal object AliveRenderer {
      * 缩放在这里做还有个好处：`photoAspect` 变成屏幕比例 ⇒ `copyTo` 的 crop 恒为 (1,1)，
      * 那个 pass 退化成 1:1 直通。
      */
-    private fun loadBitmap(ctx: Context, key: String, slot: String, maxShort: Int): Bitmap? {
+    private fun loadBitmap(
+        ctx: Context,
+        key: String,
+        slot: String,
+        maxShort: Int,
+        crop: SpatialCrop.Crop = SpatialCrop.DEFAULT,
+        blurRadius: Int = 0,
+    ): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         openPhoto(ctx, key, slot)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
@@ -3058,46 +3156,13 @@ internal object AliveRenderer {
                 },
             )
         } ?: return null
-        return coverToScreen(raw)
-    }
-
-    /**
-     * 居中 cover 裁剪到屏幕比例，再用 **Skia**（`createScaledBitmap(filter=true)`）缩到屏幕尺寸。
-     *
-     * 只在换壁纸时跑一次；Skia 的缩放是完整滤波（含 mipmap 语义），比 `GL_LINEAR`
-     * 那次单点下采样高一个档。返回的位图可能**就是入参本身**（尺寸正好时），
-     * 所以回收要用 `!==` 判断，别把正在用的图 recycle 了。
-     */
-    private fun coverToScreen(src: Bitmap): Bitmap {
-        val dstW = screenW.coerceAtLeast(1)
-        val dstH = screenH.coerceAtLeast(1)
-        if (src.width == dstW && src.height == dstH) return src
-        val srcAspect = src.width.toFloat() / src.height.coerceAtLeast(1)
-        val dstAspect = dstW.toFloat() / dstH
-        val cropW: Int
-        val cropH: Int
-        if (srcAspect > dstAspect) {
-            // 源更宽 ⇒ 裁两侧
-            cropH = src.height
-            cropW = (src.height * dstAspect).toInt().coerceIn(1, src.width)
+        val framed = if (blurRadius > 0) {
+            AliveDesktopBlur.render(raw, crop, android.util.Size(screenW, screenH), screenW, blurRadius)
         } else {
-            cropW = src.width
-            cropH = (src.width / dstAspect).toInt().coerceIn(1, src.height)
+            AliveCrop.render(raw, crop, screenW, screenH)
         }
-        val left = (src.width - cropW) / 2
-        val top = (src.height - cropH) / 2
-        val cropped = if (cropW == src.width && cropH == src.height) {
-            src
-        } else {
-            runCatching { Bitmap.createBitmap(src, left, top, cropW, cropH) }.getOrNull() ?: return src
-        }
-        val scaled = runCatching {
-            Bitmap.createScaledBitmap(cropped, dstW, dstH, true)
-        }.getOrNull()
-        if (cropped !== src) cropped.recycle()
-        if (scaled == null) return src
-        if (scaled !== cropped && scaled !== src) src.recycle()
-        return scaled
+        if (framed !== raw) raw.recycle()
+        return framed
     }
 
     /**
@@ -3282,9 +3347,14 @@ internal object AliveRenderer {
     private fun stopInternal(reason: String) {
         val had = runningKey != null
         runningKey = null
+        if (had) {
+            AliveAodClockGate.finish()
+            AliveAodWallpaperBridge.setSources(null, null)
+        }
         runningScope = -1
         aodActive = false
         unlocking = false
+        syncDeskAfterAodExit = false
         fadeTick = null
         aodExitTick?.let { handler?.removeCallbacks(it) }
         aodExitTick = null
@@ -3306,25 +3376,7 @@ internal object AliveRenderer {
         // 景深主体层：撤掉我们的图（层本身还给系统）
         runCatching { AliveOverlay.onDisabled() }
 
-        runCatching {
-            if (mounts.isNotEmpty()) {
-                val txClass = Class.forName(
-                    "android.view.SurfaceControl\$Transaction", false, javaClass.classLoader,
-                )
-                val tx = txClass.getConstructor().newInstance()
-                val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
-                for (m in mounts) {
-                    runCatching { remove.invoke(tx, m.sc) }
-                    runCatching { m.surface.release() }
-                    display?.let { d ->
-                        m.eglSurface?.let { es -> runCatching { EGL14.eglDestroySurface(d, es) } }
-                    }
-                    m.eglSurface = null
-                }
-                runCatching { txClass.getMethod("apply").invoke(tx) }
-            }
-        }
-        mounts.clear()
+        wallpaperLayers.detach()
 
         runCatching { if (photoTex != 0) GLES20.glDeleteTextures(1, intArrayOf(photoTex), 0) }
         photoTex = 0
@@ -3358,6 +3410,16 @@ internal object AliveRenderer {
         quad = null
         quadScaled = null
 
+        display?.let { d ->
+            runCatching { EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT) }
+            for (mount in mounts) {
+                mount.eglSurface?.let { surface -> runCatching { EGL14.eglDestroySurface(d, surface) } }
+                mount.eglSurface = null
+            }
+        }
+        mounts.forEach { runCatching { it.surface.release() } }
+        mounts.clear()
+
         runCatching {
             val d = display
             if (d != null) {
@@ -3371,7 +3433,9 @@ internal object AliveRenderer {
         eglConfig = null
         lastTickAt = 0L
         if (had) HookRuntime.log("$TAG 渲染器已停止（$reason）")
-    }
+            // Alive 停用 ⇒ 让系统立刻回到原版桌面熄屏路径（2026-12-07）。
+        runCatching { AliveDesktopAod.refresh() }
+}
 
     private val QUAD = floatArrayOf(
         -1f, 1f, 0f, 0f, 0f,

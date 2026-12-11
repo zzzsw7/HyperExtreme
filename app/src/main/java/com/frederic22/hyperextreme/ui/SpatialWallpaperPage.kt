@@ -1,11 +1,9 @@
 package com.frederic22.hyperextreme.ui
 
 import android.content.SharedPreferences
-import android.graphics.RectF
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -41,11 +39,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.WallpaperProc
-import com.frederic22.hyperextreme.hook.SpatialGlCore
 import com.frederic22.hyperextreme.data.SpatialControl
+import com.frederic22.hyperextreme.data.HomeCover
 import com.frederic22.hyperextreme.data.RunLog
 import com.frederic22.hyperextreme.spatial.SpatialCrop
-import kotlin.math.roundToInt
 import com.frederic22.hyperextreme.spatial.SpatialDepth
 import com.frederic22.hyperextreme.spatial.SpatialLayers
 import com.frederic22.hyperextreme.wallpaper.DynamicWallpaperPermission
@@ -130,29 +127,6 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
     // 「空间壁纸锁屏景深」（2026-10-29）：默认关；关时渲染逻辑与加它之前完全一致。
     // 生效时机与上面的「生效范围」一样 —— 生效中改只记下来，下一次替换才随属性一起推。
     var lockDepthChoice by remember { mutableStateOf(prefs.spatialLockDepth) }
-
-    // 「位移幅度」（度）与「边缘融合」（阈值）：2026-11-14 从编译期常量改成可调。
-    // 都是**拖动即生效** —— 渲染器每帧读属性（500ms 缓存），不需要重新应用壁纸。
-    var panDeg by remember { mutableFloatStateOf(prefs.spatialPanDeg) }
-    var edgeFusion by remember { mutableFloatStateOf(prefs.spatialEdgeFusion) }
-    // 「iOS 立体感」（2026-11-14）：主体刚性 + 背景慢跟随 + 主体投影。
-    var iosMode by remember { mutableStateOf(prefs.spatialIosMode) }
-
-    /** 把当前两个调参值推给渲染器（生效中才有意义）。 */
-    fun pushTuning() {
-        val key = prefs.spatialKey
-        if (!prefs.spatialActive || key.isEmpty()) return
-        com.frederic22.hyperextreme.data.SpatialFlag.push(
-            true,
-            key,
-            prefs.spatialScope,
-            prefs.spatialLockDepth,
-            SpatialCrop.encodeProp(SpatialCrop.read(ctx, key)),
-            panDeg,
-            edgeFusion,
-            iosMode,
-        )
-    }
 
     // 缓存二次确认：命中缓存后记下「哪个哈希 + 窗口截止时间」，10s 内再点才覆盖重算。
     var confirmKey by remember { mutableStateOf<String?>(null) }
@@ -274,6 +248,12 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                 scanned
             }
         }
+        val currentKey = prefs.spatialKey
+        if (mountMode == MaskPrefs.SPATIAL_MOUNT_LSPOSED && currentKey.isNotEmpty() &&
+            list.none { it.key == currentKey && it.hasLayers }
+        ) {
+            SpatialControl.disable(ctx, null)
+        }
         // 重扫后**尽量停在原来那张**（按 key 找），找不到才夹到合法范围。
         val keepKey = candidates.getOrNull(focused - 1)?.key
         candidates = list
@@ -291,7 +271,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
      * 开启空间壁纸 —— **真正的注入**。
      *
      * **关闭不再走这里**：统一交给 [SpatialControl.disable]（改 prefs → 推属性 → toast →
-     * 重启 miwallpaper），因为视差页的「功能冲突提醒」也要用同一套关闭动作。
+     * 定向撤层），因为视差页的「功能冲突提醒」也要用同一套关闭动作。
      *
      * 入口请走 [enableSpatial]（它先过一道「壁纸进程可注入」的闸门）。
      */
@@ -323,9 +303,6 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                 prefs.spatialScope,
                 prefs.spatialLockDepth,
                 cropProp,
-                prefs.spatialPanDeg,
-                prefs.spatialEdgeFusion,
-                prefs.spatialIosMode,
             )
         } else {
             com.frederic22.hyperextreme.data.SpatialFlag.push(
@@ -334,12 +311,10 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                 prefs.spatialScope,
                 prefs.spatialLockDepth,
                 cropProp,
-                prefs.spatialPanDeg,
-                prefs.spatialEdgeFusion,
-                prefs.spatialIosMode,
             )
         }
         prefs.setSpatialAppliedCrop(key, cropStamp)
+        HomeCover.request(ctx, prefs.homeBgFollowApp)
         android.util.Log.i(
             "HyperExtreme",
             "SPATIAL_UI enable key=$key active=${prefs.spatialActive} scope=${prefs.spatialScope}",
@@ -378,53 +353,34 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
         busy = true
         scope.launch {
             val outcome = withContext(Dispatchers.IO) {
-                // 高分辨率（1152）可能把 256MB 堆顶穿：OOM 就**自动降一档重试**，
-                // 而不是直接失败。降到 768 仍失败才算真失败。
-                var tier = shortSide
-                var result: Result<Pair<SpatialDepth.Result, Result<SpatialLayers.Result>>>? = null
-                while (result == null) {
-                    val attempt = runCatching {
+                try {
+                    // ③ 深度池用完立刻还：深度图尺寸 = 层图尺寸，两份工作集（20n + 56n）
+                    // 同时常驻要 168MB，分层再要一块就撞堆上限（2026-10-31）。
+                    runCatching {
                         try {
-                            // ③ 深度池用完立刻还：深度图尺寸 = 层图尺寸，两份工作集（20n + 56n）
-                            // 同时常驻要 168MB，分层再要一块就撞堆上限（2026-10-31）。
-                            val depth = try {
-                                SpatialDepth.generate(ctx, uri, tier, force)
-                            } finally {
-                                SpatialDepth.dropPool()
-                            }
-                            // ⑦ OOM 自愈：换图时最缺的是「先回收再分配」，而 ART 只在分配失败时 GC。
-                            depth to runCatching { SpatialLayers.generate(ctx, depth.dir, uri, force) }
-                                .recoverCatching { e ->
-                                    if (e !is OutOfMemoryError) throw e
-                                    SpatialLayers.dropPool()
-                                    System.gc()
-                                    SpatialLayers.generate(ctx, depth.dir, uri, force)
-                                }
+                            SpatialDepth.generate(ctx, uri, shortSide, force)
                         } finally {
-                            // ⑧ 分层池用完立刻还（2026-11-03，配合 Manifest 的 largeHeap）。
-                            SpatialLayers.dropPool()
+                            SpatialDepth.dropPool()
                         }
+                    }.map { depth ->
+                        // ⑦ OOM 自愈：换图时最缺的是「先回收再分配」，而 ART 只在分配失败时 GC。
+                        // 实测（run_log）：同一张图第一次 OutOfMemoryError、紧接着重试就能过。
+                        depth to runCatching { SpatialLayers.generate(ctx, depth.dir, uri, force) }
+                            .recoverCatching { e ->
+                                if (e !is OutOfMemoryError) throw e
+                                SpatialLayers.dropPool()
+                                System.gc()
+                                SpatialLayers.generate(ctx, depth.dir, uri, force)
+                            }
                     }
-                    if (attempt.exceptionOrNull() is OutOfMemoryError) {
-                        SpatialDepth.dropPool()
-                        SpatialLayers.dropPool()
-                        System.gc()
-                        val next = SpatialDepth.SHORT_SIDES.lastOrNull { it < tier }
-                        if (next != null) {
-                            Log.w("SpatialWallpaper", "生成 OOM（短边 $tier）→ 降到 $next 重试")
-                            tier = next
-                            continue
-                        }
-                    }
-                    result = attempt
+                } finally {
+                    // ⑧ 分层池用完立刻还（2026-11-03，配合 Manifest 的 largeHeap）。
+                    // 池是 56n（1022×2268 ⇒ 130MB），生成完还常驻的话，主进程退到后台就成了
+                    // lmkd 的首选目标 —— 大堆本来就让它在同 adj 档位里更靠前。
+                    // 代价：下一次生成要多花几百毫秒重建池（分配 9 个数组 + 清零）。
+                    // 放在 finally 里 ⇒ 分层失败/抛异常也会还。
+                    SpatialLayers.dropPool()
                 }
-                // 降级后让下拉栏反映实际生效的档位，别让界面骗人。
-                if (tier != shortSide) {
-                    Log.i("SpatialWallpaper", "实际分辨率 $tier（原选 $shortSide）")
-                    shortSide = tier
-                    prefs.setSpatialShortSide(tier)
-                }
-                result
             }
             busy = false
             outcome.fold(
@@ -593,31 +549,13 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
         //    与光栅壁纸页**同一套**（`CoverCarousel`），item 0 = 新建卡。
         //    点新建卡只做一件事：选一张图 → 直接生成一张新卡。
         Spacer(Modifier.height(BLOCK_GAP))
-        // 把 crop 换算成卡片的**归一化源矩形**（null = 整幅，不裁）。
-        //
-        // 卡片要反映「显示区域」：crop 的 uv 窗口 = 中心 ± (visibleHalf / zoom)，
-        // 而 `visibleHalf` 来自 `Geometry`（只吃比例，所以拿 aspect 造一对假尺寸即可）。
-        // 球面映射会让裁出的像素矩形比屏幕比例宽约 2.7%，卡片由 `ContentScale.Crop`
-        // 自然吸收，肉眼看不出来 —— 不需要在卡片上跑 AGSL。
-        fun srcOf(c: SpatialDepth.SpatialCandidate): RectF? {
-            val cr = c.crop
-            if (cr.cx == 0.5f && cr.cy == 0.5f && cr.zoom == 1f) return null
-            val lw = 1000
-            val lh = (1000f / c.aspect.coerceAtLeast(0.01f)).toInt().coerceAtLeast(1)
-            // 位移幅度一起传：几何边距随幅度抬，卡片上的裁剪框才能和实际显示对上。
-            val panRad = Math.toRadians(prefs.spatialPanDeg.toDouble()).toFloat()
-            val g = SpatialGlCore.geometry(screen.width, screen.height, lw, lh, panRad)
-            val halfW = g.visibleHalfX / cr.zoom
-            val halfH = g.visibleHalfY / cr.zoom
-            return RectF(cr.cx - halfW, cr.cy - halfH, cr.cx + halfW, cr.cy + halfH)
-        }
         if (loaded) {
             CoverCarousel(
                 items = candidates.map {
                     CoverItem(
                         id = it.key,
                         cover = it.cover,
-                        src = srcOf(it),
+                        src = SpatialCrop.coverSource(it.crop, it.aspect, screen),
                         // 状态胶囊（2026-11-13 用户要求）：深度 + 层图齐不齐 = 缓存算没算过。
                         // 判据直接用 `hasLayers`（`layers/layer0.png` 在不在），**不看 `source`** ——
                         // 早期缓存的组没有原图副本，但深度是算好的，那种也该显示「已计算缓存」。
@@ -924,46 +862,6 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                     prefs.setSpatialShortSide(value)
                 },
             )
-            // 「位移幅度」：主体与背景的相对位移。调小 ⇒ 轮廓撕裂带变窄，形变感下降。
-            // 2026-11-14 晚（用户定）：量程 **0.1°–10°、步进 0.1°**，默认 1.4°（= 老编译期常量 1.394°）。
-            // 大角度不再有硬限 —— 几何安全边距会跟着幅度抬（画面会略微放大）。
-            ParallaxSliderRow(
-                title = "位移幅度",
-                text = String.format(java.util.Locale.US, "%.1f°", panDeg),
-                value = panDeg,
-                range = MaskPrefs.SPATIAL_PAN_DEG_MIN..MaskPrefs.SPATIAL_PAN_DEG_MAX,
-                steps = 98,   // 0.1..10，每 0.1 一档 ⇒ 100 个值 / 98 个中间档
-                onValueChange = { panDeg = it },
-                onFinished = {
-                    prefs.setSpatialPanDeg(panDeg)
-                    pushTuning()
-                },
-            )
-            // 「边缘融合」：调大 ⇒ 轮廓过渡更软、撕裂感更弱，但立体感略降。
-            ParallaxSliderRow(
-                title = "边缘融合",
-                text = String.format(java.util.Locale.US, "%.2f", edgeFusion),
-                value = edgeFusion,
-                range = MaskPrefs.SPATIAL_DK_MIN..MaskPrefs.SPATIAL_DK_MAX,
-                steps = 13,
-                onValueChange = { edgeFusion = it },
-                onFinished = {
-                    prefs.setSpatialEdgeFusion(edgeFusion)
-                    pushTuning()
-                },
-            )
-            // 「iOS 立体感」（2026-11-14）：主体整块移动、背景慢跟随、主体带投影。
-            // 关 = 原来的两层逐像素位移，可以来回切换对比。
-            SwitchRow(
-                title = "iOS 立体感",
-                summary = "主体整块移动、背景轻微跟随，主体下方带一层投影",
-                checked = iosMode,
-                onCheckedChange = {
-                    iosMode = it
-                    prefs.setSpatialIosMode(it)
-                    pushTuning()
-                },
-            )
             // 「空间壁纸生效范围」（2026-10-28 用户要求，**排在「清除所有空间壁纸及缓存」上面**）：
             // 锁屏（默认）/ 桌面 / 全局。**无 summary**（用户指定）。
             // 只决定渲染器挂哪条壁纸 leash，**不影响层图生成** ⇒ 切换不需要重算缓存。
@@ -1060,8 +958,7 @@ internal fun SpatialWallpaperDetail(state: MaskUiState) {
                 serviceRunning = SpatialServiceMode.isRunning(ctx)
             }
             // LSPosed 模式正在生效：**统一收口**到 SpatialControl.disable（2026-10-31 用户要求）——
-            // 比原来手写的那三行多两件事：清壁纸基准 `spatialWallpaperFp`、400ms 后
-            // `killall com.miui.miwallpaper` 复位残留层。`toastText = null` 是静默，
+            // 同步清生效状态和壁纸基准，由 SystemUI 撤下当前的模块层。`toastText = null` 是静默，
             // 避免和「已清除 N 项深度缓存」叠成两条排队播。
             // ⚠️ `activeKey` 先不动：现在置空会让中间那张卡在淡出前先冒出一个删除钮。
             if (activeKey.isNotEmpty()) {

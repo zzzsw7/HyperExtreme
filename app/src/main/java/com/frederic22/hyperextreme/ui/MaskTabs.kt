@@ -77,7 +77,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.RectangleShape
-import top.yukonga.miuix.kmp.squircle.squircleClip
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.graphicsLayer
@@ -215,7 +214,7 @@ internal fun HomeTab(
     // 「显示区域」（2026-11-27）：平面口径，key = `home_bg`。
     //
     // ⚠️ **只对「自定义背景」那张图生效**：这组 `cx/cy/zoom` 是用户在调整页为 `custom.jpg`
-    // 定的；「背景同步应用状态」开着时显示的是**那条链的封面**，它没有自己的显示区域，
+    // 定的；「背景同步应用状态」开着时显示的是**那条链的封面**，同步封面取景已在取图时处理，
     // 必须铺满居中。以前不判来源 ⇒ 同步封面被按同一组 `cx/cy` 平移（用户 2026-11-27 报的
     // 「错位，且方向/幅度与调整页完全一致」）。判据由 [HomeCover.imageSource] 给。
     val cropActive = HomeCover.imageSource == HomeCover.Source.CUSTOM
@@ -1629,6 +1628,25 @@ internal fun SystemUiDetail(state: MaskUiState) {
                 }
             }
         }
+        // 「AOD 壁纸模糊」（2026-12-06 用户要求）—— 无标题、独立一张卡（同「深浅模式」的理由）。
+        // 2026-12-06 方案改为 **SystemUI 窗口级背后模糊**（`hook/AodBlur`）：AOD 进出时给
+        // `NotificationShadeWindowView` 的 ViewRootImpl 下 `BlurUtils.applyBlur(...)`，
+        // 壁纸（含模块空间/光栅/Alive 的层）一起被糊，锁屏时恢复。
+        // 只剩「模糊」一档，原来那个七档下拉与 summary 都已按用户要求删掉。
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp)
+                .padding(top = 12.dp),
+            insideMargin = PaddingValues(0.dp),
+        ) {
+            SwitchRow(
+                title = "全屏AOD壁纸模糊",
+                summary = "Alive壁纸应用时不生效",
+                checked = state.aodEffectOn,
+                onCheckedChange = { state.applyAodEffectOn(it) },
+            )
+        }
     }
 }
 
@@ -1642,10 +1660,11 @@ private val ForceToneOptions = listOf("保持系统判定", "浅色", "深色")
 private val ForceToneOptionsShortcut =
     listOf("保持系统判定", "浅色", "深色", "浅色（不透明）", "深色（不透明）")
 
+
 // ------------------------------------------------------------------ 关于
 
 // 开发者主页链接（酷安）2026-10-31 随「选择平台」弹窗搬去 `PlatformDialog.kt`
-//（见那里的 `DeveloperCoolapkUrl`）—— 开发者卡现在先弹窗、由弹窗分发到 Github / B 站 / 酷安。
+//（见那里的 `DeveloperCoolapkUrl`）—— 开发者卡现在先弹窗、由弹窗分发到 GitHub / B 站 / 酷安。
 
 /** 捐赠入口 —— 主页那张「通过捐赠支持开发者」卡点一下打开这个链接（2026-10-29）。 */
 private const val DonateUrl = "https://afdian.com/a/Frederic22"
@@ -2030,10 +2049,12 @@ internal fun AboutTab(
                             painter = painterResource(R.drawable.profile_photo),
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
+                            // 平滑圆角（2026-12-05 用户指定）：miuix 官方 squircle，cornerRadius 12dp，
+                            // `extension` 走默认 1.1 ⇒ 有效角半径 13.2dp，与封面卡 / 胶囊同一口径。
                             modifier = Modifier
                                 .padding(end = 6.dp)
                                 .size(48.dp)
-                                .clip(RoundedCornerShape(14.dp)),
+                                .squircleClip(12.dp),
                         )
                     },
                     endActions = { LinkArrow() },

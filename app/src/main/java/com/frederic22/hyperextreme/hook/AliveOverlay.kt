@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
+import android.graphics.Matrix
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RuntimeShader
@@ -14,6 +15,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import com.frederic22.hyperextreme.data.AliveCrop
 import com.frederic22.hyperextreme.data.AliveFlag
 
 /**
@@ -481,15 +483,10 @@ half4 main(float2 fragCoord) {
             BitmapFactory.decodeStream(it, null, bounds)
         }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        // ⚠️ **必须 cover 到屏幕尺寸**（2026-11-08「主体错位」的根因）：
-        //    `BitmapShader` 的 `eval()` 是**像素 1:1** 映射，不是"整张图铺满绘制区"。
-        //    2000×3333 的主体图叠在 1200×2670 的 View 上，`src * uViewSize` 只取到
-        //    位图左上角那一块 ⇒ 主体和背景球里的内容完全错位。
-        //    裁剪口径还要与 `AliveRenderer.loadBitmap` 的 `coverToScreen` 一致
-        //    （居中 cover），否则两张图虽然都"满屏"，内容位置仍差一截。
-        val dm = ctx.resources.displayMetrics
-        val dstW = dm.widthPixels.coerceAtLeast(1)
-        val dstH = dm.heightPixels.coerceAtLeast(1)
+        // BitmapShader 以屏幕像素取样，取景和尺寸必须与锁屏底图一致。
+        val screen = AliveCrop.screenSize(ctx)
+        val dstW = screen.width
+        val dstH = screen.height
         var sample = 1
         val short = minOf(bounds.outWidth, bounds.outHeight)
         val cap = maxOf(dstW, dstH)
@@ -503,42 +500,13 @@ half4 main(float2 fragCoord) {
                 },
             )
         } ?: return null
-        coverToScreen(raw, dstW, dstH)
+        val crop = AliveCrop.readApplied(ctx, key).lock
+        val framed = AliveCrop.render(raw, crop, dstW, dstH)
+        if (framed !== raw) raw.recycle()
+        framed
     }.onFailure {
         HookRuntime.log("ALIVE 景深 读图失败：${it.javaClass.simpleName}: ${it.message}")
     }.getOrNull()
-
-    /**
-     * 居中 cover 裁剪到屏幕比例，再用 Skia 缩到屏幕尺寸（与 `AliveRenderer.coverToScreen` 同一口径）。
-     *
-     * 产物与 View 尺寸 1:1 ⇒ `BitmapShader` 的 `eval(src * uViewSize)` 才是对的。
-     */
-    private fun coverToScreen(src: Bitmap, dstW: Int, dstH: Int): Bitmap {
-        if (src.width == dstW && src.height == dstH) return src
-        val srcAspect = src.width.toFloat() / src.height.coerceAtLeast(1)
-        val dstAspect = dstW.toFloat() / dstH
-        val cropW: Int
-        val cropH: Int
-        if (srcAspect > dstAspect) {
-            cropH = src.height
-            cropW = (src.height * dstAspect).toInt().coerceIn(1, src.width)
-        } else {
-            cropW = src.width
-            cropH = (src.width / dstAspect).toInt().coerceIn(1, src.height)
-        }
-        val left = (src.width - cropW) / 2
-        val top = (src.height - cropH) / 2
-        val cropped = if (cropW == src.width && cropH == src.height) {
-            src
-        } else {
-            runCatching { Bitmap.createBitmap(src, left, top, cropW, cropH) }.getOrNull() ?: return src
-        }
-        val scaled = runCatching { Bitmap.createScaledBitmap(cropped, dstW, dstH, true) }.getOrNull()
-        if (cropped !== src) cropped.recycle()
-        if (scaled == null) return src
-        if (scaled !== src) src.recycle()
-        return scaled
-    }
 
     /**
      * 每帧推一次（由 `AliveRenderer` 在 GL 线程调用）。
@@ -756,10 +724,25 @@ half4 main(float2 fragCoord) {
             super.onSizeChanged(w, h, oldw, oldh)
             pivotX = w * 0.5f
             pivotY = h * 0.4f
+            updateBitmapScale(w, h)
+        }
+
+        private var bitmapWidth = 0
+        private var bitmapHeight = 0
+
+        private fun updateBitmapScale(w: Int, h: Int) {
+            val shader = bitmapShader ?: return
+            if (w <= 0 || h <= 0) return
+            shader.setLocalMatrix(Matrix().apply {
+                setScale(w.toFloat() / bitmapWidth, h.toFloat() / bitmapHeight)
+            })
         }
 
         fun setBitmap(bmp: Bitmap) {
+            bitmapWidth = bmp.width
+            bitmapHeight = bmp.height
             bitmapShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+            updateBitmapScale(width, height)
             invalidate()
         }
 

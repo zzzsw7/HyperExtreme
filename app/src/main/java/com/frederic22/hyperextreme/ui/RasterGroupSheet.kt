@@ -276,6 +276,20 @@ internal fun RasterGroupSheet(
             },
         ) { RasterMode.entries.size }
     }
+
+    // ⚠️ **补丁（2026-12-04，miuix 修好后删除，改回 `selected = modePager.currentPage`）**
+    //
+    // `GlassSegmentedTabRow` 内部是 `LaunchedEffect(index, settleGeneration, tabs.size, gap)`
+    // —— **双 key**：抬手时它的 `finally` 会 `settleGeneration++`（触发一次重启），而 pager
+    // 滚过页面中点后 `index` 变又触发一次。第二次重启会打断第一次的 `Animatable.animateTo`
+    // ⇒ 指示器表现为「滑一下、顿一下、再滑」（用户 2026-12-04 观察到，间隔极快）。
+    // rc04 的 `GlassTabRow.kt` 与 rc03 逐字节相同，**上游未修**。
+    //
+    // 绕法：`selected` 用一个**点击时立即跟随**的本地状态 ⇒ `index` 与 `settleGeneration`
+    // 同帧变化 ⇒ effect 只重启一次。用户自己滑动 pager 时仍由 `currentPage` 回灌。
+    val pagerPage = modePager.currentPage
+    var tabSelected by remember { mutableIntStateOf(pagerPage) }
+    LaunchedEffect(pagerPage) { tabSelected = pagerPage }
     /** 当前视频文件名（组目录内）；null = 没有视频。 */
     var videoName by remember { mutableStateOf<String?>(null) }
     /** 打开时的视频快照 —— 取消（✕）时靠它判断本次导入的视频要不要删。 */
@@ -918,10 +932,15 @@ internal fun RasterGroupSheet(
         //    另外 header 的 Column 自带 `insideMargin` 横向内边距，和卡片流左右天然对齐。
         headerBottomContent = {
             RasterModeTabRow(
-                selected = modePager.currentPage,
+                // 补丁：本地状态（见 `modePager` 下方的注释），miuix 修好后改回 `modePager.currentPage`。
+                selected = tabSelected,
                 // ⚠️ 用 miuix 的 `springAnimateToPage`（`PagerNavigationSpringSpec`），
                 //    不能用 `animateScrollToPage` —— 后者是 Foundation 默认弹簧，比主界面快一截。
-                onSelect = { scope.launch { modePager.springAnimateToPage(it) } },
+                onSelect = {
+                    // 补丁配套：先改本地状态（与抬手同帧），再驱动 pager。
+                    tabSelected = it
+                    scope.launch { modePager.springAnimateToPage(it) }
+                },
                 backdrop = LocalPageBackdrop.current,
                 // 横向 12：`insideMargin` 从 24 改成 12 后，靠这里补回原位（2026-11-28）。
                 // 纵向的 12 是卡片流到 tabrow 的间距（用户 2026-11-28 定）。
@@ -1538,7 +1557,8 @@ private fun SlotCard(
 ) {
     // 分批出图：还没轮到就传 null 进 `rememberCover` —— 里面是 `produceState(key)`，
     // key 从空串变文件路径时会重启解码；所以从"底色"到"出图"不需要额外状态。
-    val cover = rememberCover(if (loadCover) file else null)
+    val output = with(LocalDensity.current) { android.util.Size(slotW.roundToPx(), slotH.roundToPx()) }
+    val cover = rememberCover(if (loadCover) file else null, output)
     // 序号胶囊的玻璃（2026-11-13）：与一级页卡片流**同一套** —— 每张卡一个 backdrop，
     // 磨的是这张卡自己的封面，胶囊画在层外（否则会把自己也画进 backdrop = 自模糊）。
     val canBlur = remember { isRuntimeShaderSupported() }

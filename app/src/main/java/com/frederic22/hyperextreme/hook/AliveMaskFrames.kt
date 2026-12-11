@@ -1,7 +1,9 @@
 package com.frederic22.hyperextreme.hook
 
 import android.content.res.AssetManager
+import java.io.DataInputStream
 import java.nio.ByteBuffer
+import java.util.zip.InflaterInputStream
 import java.nio.ByteOrder
 import java.util.LinkedHashMap
 import java.util.concurrent.Executors
@@ -349,6 +351,19 @@ internal object AliveMaskFrames {
         val buf = runCatching { decode(a, i) }.getOrNull() ?: return null
         synchronized(lock) { putLocked(i, buf) }
         return buf
+    }
+
+    /** 浮页使用与 GL 同一帧遮罩及纸背取景偏移。 */
+    fun steadyPreview(a: AssetManager): Pair<IntArray, FloatArray> {
+        val rgb = ByteArray(BYTES)
+        DataInputStream(InflaterInputStream(a.open("$DIR/000.rgbz"))).use { it.readFully(rgb) }
+        val rearOff = buildGray(ByteBuffer.wrap(rgb)).rearOff
+        val packed = IntArray(SIZE * SIZE) { i ->
+            val p = i * 3
+            ((rgb[p].toInt() and 255) shl 16) or
+                ((rgb[p + 1].toInt() and 255) shl 8) or (rgb[p + 2].toInt() and 255)
+        }
+        return packed to rearOff
     }
 
     private fun decode(a: AssetManager, index: Int): ByteBuffer {

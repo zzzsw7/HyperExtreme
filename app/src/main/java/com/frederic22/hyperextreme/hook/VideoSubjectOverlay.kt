@@ -309,6 +309,12 @@ internal object VideoSubjectOverlay {
             .start()
     }
 
+    /** 压暗渐变期间逐帧重录（语义同 `RasterOverlay.refreshDim`）。 */
+    fun refreshDim() {
+        if (Looper.myLooper() == Looper.getMainLooper()) view?.invalidate()
+        else mainHandler.post { runCatching { view?.invalidate() } }
+    }
+
     fun onExitAod() {
         val v = view ?: return
         fadeStarted = false

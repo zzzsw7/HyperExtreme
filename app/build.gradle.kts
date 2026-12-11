@@ -38,8 +38,8 @@ android {
         targetSdk = 37
         // CI 构建可覆盖版本号：`-PheVersionCode=900123 -PheVersionName=ci.123`。
         // 本地/发行构建不带这两个参数，回落到上游这一版的版本号。
-        versionCode = (findProperty("heVersionCode") as String?)?.toInt() ?: 1102006
-        versionName = (findProperty("heVersionName") as String?) ?: "1.1 Beta2"
+        versionCode = (findProperty("heVersionCode") as String?)?.toInt() ?: 1109004
+        versionName = (findProperty("heVersionName") as String?) ?: "1.1"
 
         ndk {
             abiFilters += "arm64-v8a"

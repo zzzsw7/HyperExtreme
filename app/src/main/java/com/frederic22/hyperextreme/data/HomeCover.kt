@@ -1,11 +1,15 @@
 package com.frederic22.hyperextreme.data
 
 import android.content.Context
+import android.graphics.RectF
+import android.view.WindowManager
+import android.util.Size
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import com.frederic22.hyperextreme.spatial.SpatialCrop
 import com.frederic22.hyperextreme.spatial.SpatialDepth
 import com.frederic22.hyperextreme.ui.WallpaperChain
 import com.frederic22.hyperextreme.ui.WallpaperConflict
@@ -82,7 +86,7 @@ internal object HomeCover {
      * 当前这张图**从哪来**（2026-11-27）。
      *
      * 主页的「显示区域」（`HomeBg.CROP_KEY` 那组 `cx/cy/zoom`）只属于**自定义背景**那张图；
-     * 同步封面（正在应用那条链的封面）没有自己的显示区域，必须是「铺满居中」。
+     * 同步封面进入主页前已处理自身取景，主页只按容器铺满。
      * 以前不区分来源 ⇒ 只要调过自定义背景的显示区域，同步封面也会被按同一组 `cx/cy`
      * 平移（用户 2026-11-27 报的「错位，方向和幅度与调整页完全一致」）。
      */
@@ -101,8 +105,15 @@ internal object HomeCover {
         NONE,
     }
 
-    /** 最近一次解码结果。与 [pixelFile] / [pixelStamp] 一起构成"同一张图"的判据。 */
-    private var pixelFile: File? = null
+    /** 最近一次解码结果。与 [pixelCover] / [pixelStamp] 一起构成"同一张图"的判据。 */
+    private data class Cover(
+        val file: File,
+        val crop: SpatialCrop.Crop? = null,
+        val screen: Size? = null,
+        val spatialSource: RectF? = null,
+    )
+
+    private var pixelCover: Cover? = null
     private var pixelStamp: Long = 0L
     private var pixel: ImageBitmap? = null
 
@@ -136,8 +147,10 @@ internal object HomeCover {
                 do {
                     dirty = false
                     val follow = wantSync
-                    val (file, source) = withContext(Dispatchers.IO) { resolve(app, follow) }
-                    val bitmap = withContext(Dispatchers.IO) { imageFor(file) }
+                    val (bitmap, source) = withContext(Dispatchers.IO) {
+                        val (cover, source) = resolve(app, follow)
+                        imageFor(cover) to source
+                    }
                     image = bitmap
                     // 与 image 同步写：主页据此决定要不要套用自定义背景的「显示区域」。
                     imageSource = if (bitmap == null) Source.NONE else source
@@ -154,11 +167,11 @@ internal object HomeCover {
      * 返回值里带上**来源** —— 主页要靠它判断「当前这张图是否吃自定义背景的显示区域」
      *（只有 [Source.CUSTOM] 才吃，见 [imageSource]）。
      */
-    private fun resolve(ctx: Context, followApp: Boolean): Pair<File?, Source> {
+    private fun resolve(ctx: Context, followApp: Boolean): Pair<Cover?, Source> {
         val synced = if (followApp) runningCover(ctx) else null
         if (synced != null) return synced to Source.SYNCED
         val custom = HomeBg.customFile(ctx).takeIf { it.isFile }
-        return custom to if (custom != null) Source.CUSTOM else Source.NONE
+        return custom?.let { Cover(it) } to if (custom != null) Source.CUSTOM else Source.NONE
     }
 
     /**
@@ -177,7 +190,7 @@ internal object HomeCover {
      *
      * 只在 IO 线程调用（服务模式下会走 `WallpaperManager` 的跨进程查询）。
      */
-    private fun runningCover(ctx: Context): File? {
+    private fun runningCover(ctx: Context): Cover? {
         val prefs = MaskPrefs(ctx)
         // 与主页「当前应用」卡、冲突弹窗共用同一份判据：三处对「在不在跑」永远一个答案。
         // 这里从 prefs 取视差状态，不读 MaskUiState（本函数跑在 IO 线程）。
@@ -193,7 +206,12 @@ internal object HomeCover {
                         prefs.spatialKey
                     }
                     if (key.isEmpty()) return@runCatching null
-                    SpatialDepth.listCandidates(ctx).firstOrNull { it.key == key }?.cover
+                    val candidate = SpatialDepth.listCandidates(ctx).firstOrNull { it.key == key }
+                        ?: return@runCatching null
+                    val file = candidate.cover ?: return@runCatching null
+                    val bounds = ctx.getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+                    val screen = bounds?.let { Size(it.width(), it.height()) } ?: AliveCrop.screenSize(ctx)
+                    Cover(file, spatialSource = SpatialCrop.coverSource(candidate.crop, candidate.aspect, screen))
                 }
 
                 WallpaperChain.RASTER -> {
@@ -206,13 +224,14 @@ internal object HomeCover {
                     // 用 `homeCoverFile` 而不是 `coverFile`（2026-11-30）：视频光栅的卡片封面
                     // 只有 540 短边，铺 1200×2670 的主页会明显发糊；`homeCoverFile` 对视频组
                     // 会给 `.cover_hi.jpg`（1200），图片组仍是原图。
-                    RasterStore.list(ctx).firstOrNull { it.id == id }?.homeCoverFile
+                    RasterStore.list(ctx).firstOrNull { it.id == id }?.homeCoverFile?.let { Cover(it) }
                 }
 
                 WallpaperChain.ALIVE -> {
                     val id = prefs.aliveActiveId
                     if (id.isEmpty()) return@runCatching null
-                    AliveStore.list(ctx).firstOrNull { it.id == id }?.coverFile
+                    val item = AliveStore.list(ctx).firstOrNull { it.id == id } ?: return@runCatching null
+                    item.coverFile?.let { Cover(it, item.coverCrop, AliveCrop.screenSize(ctx)) }
                 }
             }
         }.getOrNull()
@@ -224,15 +243,21 @@ internal object HomeCover {
      * 只在 IO 线程调用（由 [request] 的同一个协程串行执行 ⇒ [pixel] 无需加锁）。
      * 解码失败返回 null（调用方回退 `home_sample`），旧缓存保留。
      */
-    private fun imageFor(file: File?): ImageBitmap? {
-        if (file == null) return null
+    private fun imageFor(cover: Cover?): ImageBitmap? {
+        val file = cover?.file ?: return null
         val stamp = file.lastModified() * 31 + file.length()
         val cached = pixel
-        if (cached != null && pixelFile == file && pixelStamp == stamp) return cached
+        if (cached != null && pixelCover == cover && pixelStamp == stamp) return cached
 
-        val decoded = SpatialDepth.decodePreview(file, SHORT_SIDE) ?: return null
+        val crop = cover.crop
+        val screen = cover.screen
+        val decoded = when {
+            crop != null && screen != null -> AliveStore.decodeCropped(file, crop, screen, screen.width)
+            cover.spatialSource != null -> RasterStore.decodeCard(file, cover.spatialSource, SHORT_SIDE)
+            else -> SpatialDepth.decodePreview(file, SHORT_SIDE)
+        } ?: return null
         val bitmap = decoded.asImageBitmap()
-        pixelFile = file
+        pixelCover = cover
         pixelStamp = stamp
         pixel = bitmap
         return bitmap

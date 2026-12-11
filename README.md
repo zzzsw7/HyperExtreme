@@ -27,6 +27,8 @@ HyperExtreme是一款LSPosed美化模块，支持空间壁纸、光栅壁纸、A
 
 **作者@Frederic22：[哔哩哔哩](https://space.bilibili.com/204757951)/[酷安](https://www.coolapk.com/u/3268364)/[GitHub](https://github.com/22Frederic)**
 
+**通过捐赠支持开发者：[爱发电](https://afdian.com/a/Frederic22)**
+
 模块内有检测更新功能，如果想收到更新提示，可以打开“自动检测更新”选项。
 
 <p align="center">

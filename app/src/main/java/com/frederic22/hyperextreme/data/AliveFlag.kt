@@ -56,6 +56,22 @@ object AliveFlag {
      */
     const val PROP_DEPTH = "debug.hyperextreme.alive_depth"
 
+    /**
+     * 「非全屏 AOD 连续过渡」开关（2026-12-07）：`1` = 开（**默认**）、`0` = 关。
+     *
+     * 消费方在 SystemUI 的 `hook/AliveDesktopAod` —— 它会在桌面按电源键时把系统的
+     * `mScreenOffNeedLinkageAnim` 强行置 true，跳过 ~720ms 纯黑渐隐，直接走 linkage 动画。
+     * 出问题时关掉即可回到系统原版行为。
+     */
+    const val PROP_DESK_AOD = "debug.hyperextreme.alive_desk_aod"
+
+    /** 异步写「非全屏 AOD 连续过渡」开关。 */
+    internal fun pushDeskAod(on: Boolean) {
+        Thread {
+            runCatching { RootShell.run("setprop $PROP_DESK_AOD ${if (on) 1 else 0}") }
+        }.start()
+    }
+
     /** 异步写属性；root 不可用时静默失败（界面状态仍然正确，只是不生效）。 */
     fun push(
         active: Boolean,
@@ -71,12 +87,13 @@ object AliveFlag {
             "setprop $PROP_DEPTH ${if (active && depth) 1 else 0}; " +
             "setprop $PROP_STYLE ${if (active) style else 0}; " +
             "setprop $PROP_VER ${if (active) ver else ""}"
-        Thread {
-            val r = runCatching { RootShell.run(script) }.getOrNull()
+        HookWallpaperControl.publish {
+            val stop = if (active) "" else HookWallpaperControl.stopCommand(HookWallpaperControl.Chain.ALIVE)
+            val r = runCatching { RootShell.run(script + "; " + stop) }.getOrNull()
             if (r == null || !r.ok) {
                 android.util.Log.w("HyperExtreme", "AliveFlag: setprop 失败（${r?.output?.take(160) ?: "异常"}）")
             }
-        }.start()
+        }
     }
 
     /** 渲染器自报"正在出帧"（只用于诊断）。 */

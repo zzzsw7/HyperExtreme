@@ -1,6 +1,12 @@
 package com.frederic22.hyperextreme.hook
 
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.view.SurfaceControl
+import com.frederic22.hyperextreme.data.HookWallpaperControl
 import com.frederic22.hyperextreme.data.MaskPrefs
+import com.frederic22.hyperextreme.data.SpatialFlag
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import java.util.concurrent.ConcurrentHashMap
@@ -51,6 +57,60 @@ internal object SpatialWallpaperAlpha {
 
     /** 系统壁纸真实 alpha ×1000。空 = 没写过（SystemUI 侧按"未知"处理）。 */
     const val PROP_ALPHA = "debug.hyperextreme.spatial_wp_alpha"
+    private const val PROP_OVERRIDE_PENDING = "debug.hyperextreme.spatial_alpha_pending"
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    private val overridden = LinkedHashMap<SurfaceControl, Float>()
+    private var overriddenAtStop = ""
+
+    private val restoreTask = object : Runnable {
+        override fun run() {
+            synchronized(overridden) {
+                if (overridden.isEmpty()) return
+                if (!rendering() || overriddenAtStop != stopToken()) restoreOriginalAlpha()
+                if (overridden.isNotEmpty()) main.postDelayed(this, 32L)
+            }
+        }
+    }
+
+    private fun stopToken() = HookRuntime.systemProperty(HookWallpaperControl.Chain.SPATIAL.stopProperty)
+
+    /** 仅在停止的独立线程上等待，让原系统壁纸先接住撤层。 */
+    fun awaitOriginalAlpha() {
+        val deadline = SystemClock.uptimeMillis() + 120L
+        while (HookRuntime.systemProperty(PROP_OVERRIDE_PENDING) == "1" &&
+            SystemClock.uptimeMillis() < deadline
+        ) SystemClock.sleep(8L)
+    }
+
+    private fun rememberOriginalAlpha(surface: SurfaceControl, alpha: Float) {
+        if (overridden.isEmpty()) {
+            overriddenAtStop = stopToken()
+            writeProperty(PROP_OVERRIDE_PENDING, "1")
+            main.postDelayed(restoreTask, 32L)
+        }
+        overridden[surface] = alpha
+    }
+
+    private fun forgetOriginalAlpha(surface: SurfaceControl) {
+        if (overridden.remove(surface) != null && overridden.isEmpty()) {
+            main.removeCallbacks(restoreTask)
+            writeProperty(PROP_OVERRIDE_PENDING, "0")
+        }
+    }
+
+    private fun restoreOriginalAlpha() {
+        runCatching {
+            SurfaceControl.Transaction().use { tx ->
+                for ((surface, alpha) in overridden) {
+                    if (surface.isValid) tx.setAlpha(surface, alpha)
+                }
+                tx.apply()
+            }
+            overridden.clear()
+            main.removeCallbacks(restoreTask)
+            writeProperty(PROP_OVERRIDE_PENDING, "0")
+        }.onFailure { log("恢复系统壁纸透明度失败：$it") }
+    }
 
     private val logged = ConcurrentHashMap<String, Boolean>()
 
@@ -69,6 +129,7 @@ internal object SpatialWallpaperAlpha {
      * 露出来的就是一片黑；而锁屏态压 0 才有意义（消掉「我们的图淡出时和系统壁纸叠加」的重影）。
      */
     private fun rendering(): Boolean {
+        if (HookRuntime.systemProperty(SpatialFlag.PROP_ACTIVE).trim() != "1") return false
         if (HookRuntime.systemProperty(
                 com.frederic22.hyperextreme.data.SpatialFlag.PROP_RENDERING,
             ).trim() != "1"
@@ -84,6 +145,7 @@ internal object SpatialWallpaperAlpha {
     }
 
     fun install(module: XposedModule, loader: ClassLoader): Boolean {
+        writeProperty(PROP_OVERRIDE_PENDING, "0")
         val cls = runCatching { Class.forName(CLS_ENGINE, false, loader) }.getOrNull()
         if (cls == null) {
             log("未找到 $CLS_ENGINE")
@@ -110,27 +172,30 @@ internal object SpatialWallpaperAlpha {
                         val args = chain.getArgs()
                         val idx = args.indexOfFirst { it is Float }
                         if (idx < 0) return chain.proceed()
-                        if (!enabled()) return chain.proceed()
                         val alpha = args[idx] as Float
-                        // 1) **先把真值桥出去**（无论后面压不压，SystemUI 都要这个数）
-                        publish(alpha)
-                        // 2) **再把系统壁纸压 0** —— 只在我们的图真的在显示时
-                        if (overrideDisabled || !rendering()) return chain.proceed()
-                        if (args.size != 2) {
-                            // 参数结构不认识（可能带接收者）⇒ 宁可不压，只桥真值
-                            if (logged.putIfAbsent("argc", true) == null) {
-                                log("参数个数 ${args.size} != 2 ⇒ 不改参数（只桥真值）")
+                        val bridgeEnabled = enabled()
+                        if (bridgeEnabled) publish(alpha)
+                        val surface = args.firstOrNull { it is SurfaceControl } as? SurfaceControl
+                            ?: return chain.proceed()
+                        return synchronized(overridden) {
+                            if (!bridgeEnabled || overrideDisabled || args.size != 2 || !rendering()) {
+                                // 系统已提交新的透明度，延迟恢复无需再写入此层。
+                                return@synchronized chain.proceed().also { forgetOriginalAlpha(surface) }
                             }
-                            return chain.proceed()
-                        }
-                        val newArgs = args.toMutableList().also { it[idx] = 0f }.toTypedArray()
-                        return try {
-                            chain.proceed(newArgs)
-                        } catch (t: Throwable) {
-                            // 抛异常说明原方法没执行 —— 安全回退，并**永久停止尝试**
-                            overrideDisabled = true
-                            log("改参数失败，永久退回只桥真值：${t.javaClass.simpleName}: ${t.message}")
-                            chain.proceed()
+                            if (overridden.isNotEmpty() && overriddenAtStop != stopToken()) {
+                                restoreOriginalAlpha()
+                            }
+                            val newArgs = args.toMutableList().also { it[idx] = 0f }.toTypedArray()
+                            try {
+                                rememberOriginalAlpha(surface, alpha)
+                                chain.proceed(newArgs)
+                            } catch (error: IllegalArgumentException) {
+                                overrideDisabled = true
+                                log("改参数失败，永久退回只桥真值：$error")
+                                chain.proceed().also {
+                                    forgetOriginalAlpha(surface)
+                                }
+                            }
                         }
                     }
                 })
@@ -182,4 +247,14 @@ internal object SpatialWallpaperAlpha {
     }
 
     private fun log(msg: String) = HookRuntime.log("SPATIAL 壁纸alpha $msg")
+
+    private fun writeProperty(key: String, value: String) {
+        runCatching {
+            Class.forName("android.os.SystemProperties")
+                .getMethod("set", String::class.java, String::class.java)
+                .invoke(null, key, value)
+        }.onFailure {
+            if (logged.putIfAbsent(key, true) == null) log("写入 $key 失败：$it")
+        }
+    }
 }

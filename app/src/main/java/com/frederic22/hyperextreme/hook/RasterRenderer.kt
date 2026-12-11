@@ -161,17 +161,21 @@ internal object RasterRenderer {
 
     private var appCtx: Context? = null
 
-    fun isRunning(): Boolean = runningKey != null
+    fun isRunning(): Boolean = runningKey != null && wallpaperLayers.acceptingLayers
 
     internal fun currentKey(): String? = runningKey
 
     /** 由轮询线程调用；已经在跑同一个组同一档就直接返回。 */
+    @Synchronized
     fun start(ctx: Context, key: String, scope: Int) {
         val h = ensureHandler()
         val app = ctx.applicationContext
+        val request = wallpaperLayers.requestStart()
         h.post {
+            if (!wallpaperLayers.isLatest(request)) return@post
             if (runningKey == key && runningScope == scope) return@post
             if (runningKey != null) stopInternal("重建")
+            if (!wallpaperLayers.begin(request)) return@post
             runCatching { startInternal(app, key, scope) }
                 .onFailure {
                     HookRuntime.log("RASTER 启动失败：${it.javaClass.simpleName}: ${it.message}")
@@ -180,7 +184,12 @@ internal object RasterRenderer {
         }
     }
 
+    @Synchronized
     fun stop() {
+        wallpaperLayers.cancel()
+        RasterOverlay.onDisabled()
+        VideoSubjectOverlay.setEnabled(false)
+        VideoSubjectOverlay.onDisabled()
         handler?.post { stopInternal("关闭") }
     }
 
@@ -200,6 +209,7 @@ internal object RasterRenderer {
         var eglSurface: EGLSurface? = null,
     )
 
+    private val wallpaperLayers = WallpaperLayerCleanup("RASTER")
     private val mounts = ArrayList<Mount>(2)
     private var display: EGLDisplay? = null
     private var context: EGLContext? = null
@@ -413,8 +423,21 @@ internal object RasterRenderer {
     private var aodHomeGen = 0
     /** AOD 归位时长（毫秒）—— 与空间壁纸 `HOME_DURATION_MS` 同一手感。 */
     private val AOD_HOME_MS = 750L
+    /** 闸门恢复的重试：亮屏瞬间 `screenOn()` 可能还是 false，最多重试 10 次 × 300ms。 */
+    private val RESUME_RETRY_MS = 300L
+    private val RESUME_RETRY_MAX = 10
+
     /** AOD 压暗系数（1 = 原亮度）。**volatile**：景深层 AGSL 在主线程读同一个值。 */
     @Volatile private var dim = 1f
+
+    /** 压暗渐变时长 —— 与空间壁纸 `AOD_ANIM_MS` **同一口径**（2026-12-06 用户要求同步光栅）。 */
+    private val AOD_DIM_MS = 300L
+
+    /** 压暗渐变的 tick（null = 没在跑）。只在 GL 线程读写。 */
+    private var dimTick: Runnable? = null
+
+    /** 压暗渐变的代际（取消时自增，过期 tick 直接退出、不写状态）。 */
+    private var dimGen = 0
     private var screenReceiver: BroadcastReceiver? = null
     private var resetRun: Runnable? = null
 
@@ -632,6 +655,7 @@ internal object RasterRenderer {
                 .setName(name)
                 .setBufferSize(screenW, screenH)
                 .build()
+            wallpaperLayers.track(sc)
             val surface = Surface(sc)
             val es = EGL14.eglCreateWindowSurface(
                 display, eglConfig, surface, intArrayOf(EGL14.EGL_NONE), 0,
@@ -911,7 +935,7 @@ internal object RasterRenderer {
                 HookRuntime.log("RASTER 挂载失败：${it.javaClass.simpleName}: ${it.message}")
             }
         }
-        runCatching { txClass.getMethod("apply").invoke(tx) }
+        wallpaperLayers.mount(tx as android.view.SurfaceControl.Transaction)
 
         // 仅桌面档挂在共用 leash 上：锁屏时必须自己隐掉，否则「仅桌面」变成「全局」。
         if (desktopOnlyShared) {
@@ -934,18 +958,15 @@ internal object RasterRenderer {
         }
         if (kept.size != mounts.size && kept.isNotEmpty()) {
             val drop = mounts.filter { it !in kept }
+            wallpaperLayers.discard(drop.map { it.sc })
             runCatching {
-                val tx2 = txClass.getConstructor().newInstance()
-                val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
                 for (m in drop) {
-                    runCatching { remove.invoke(tx2, m.sc) }
                     runCatching { m.surface.release() }
                     display?.let { d ->
                         m.eglSurface?.let { es -> runCatching { EGL14.eglDestroySurface(d, es) } }
                     }
                     m.eglSurface = null
                 }
-                txClass.getMethod("apply").invoke(tx2)
             }
             mounts.clear()
             mounts.addAll(kept)
@@ -969,6 +990,7 @@ internal object RasterRenderer {
                 if (attempt > 0) HookRuntime.log("RASTER 挂载重试成功（第 ${attempt + 1} 次）")
                 return
             } catch (e: IllegalStateException) {
+                if (!wallpaperLayers.acceptingLayers) throw e
                 attempt++
                 if (attempt >= 8) {
                     HookRuntime.log("RASTER 挂载重试耗尽（8 次），判启动失败：${e.message}")
@@ -1008,17 +1030,7 @@ internal object RasterRenderer {
         musicFadeTick?.let { handler?.removeCallbacks(it) }
         musicFadeTick = null
 
-        runCatching {
-            if (mounts.isNotEmpty()) {
-                val txClass = Class.forName(
-                    "android.view.SurfaceControl\$Transaction", false, javaClass.classLoader,
-                )
-                val tx = txClass.getConstructor().newInstance()
-                val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
-                for (m in mounts) remove.invoke(tx, m.sc)
-                txClass.getMethod("apply").invoke(tx)
-            }
-        }
+        wallpaperLayers.detach()
         // GL 资源必须在**上下文还活着**时删；`eglTerminate` 之后 GL 已经没了。
         runCatching {
             for (i in slotTex.indices) {
@@ -1454,6 +1466,9 @@ internal object RasterRenderer {
                         aodFrozen = false
                         unfreezeTransition()
                         reregisterSensor(c ?: ctx)
+                        // 兜底（2026-12-07）：同 SpatialRenderer —— `fgPaused` 时重注册会跳过，
+                        // 关闭 AOD + 直接进桌面这条路径没有 `setState` 变化 ⇒ 必须主动踢一脚。
+                        resumeDrive("亮屏")
                         // 灭屏期间不 swap，画面停在旧帧 ⇒ 亮屏后强制补一帧。
                         forceDraw()
                     }
@@ -1528,12 +1543,17 @@ internal object RasterRenderer {
     }
 
     /** 恢复驱动：重新注册并补一帧（`lastGyroAt = 0` ⇒ 首帧按默认 dt，不会拿巨大 dt 积分）。 */
-    private fun resumeDrive(why: String) {
+    private fun resumeDrive(why: String, retries: Int = 0) {
         val h = handler ?: return
         h.post {
             if (runningKey == null || !fgPaused) return@post
             if (!ForegroundGate.screenOn()) {
-                HookRuntime.log("RASTER 恢复驱动跳过（灭屏，交给亮屏广播）")
+                // 同 SpatialRenderer：亮屏瞬间可能还没 ready，一次性放弃会让 fgPaused 永远停在 true。
+                if (retries >= RESUME_RETRY_MAX) {
+                    HookRuntime.log("RASTER 恢复驱动放弃（重试 $retries 次仍灭屏）")
+                    return@post
+                }
+                h.postDelayed({ runCatching { resumeDrive("$why·重试${retries + 1}", retries + 1) } }, RESUME_RETRY_MS)
                 return@post
             }
             val ctx = appCtx ?: HookRuntime.appContext() ?: return@post
@@ -1578,12 +1598,13 @@ internal object RasterRenderer {
      * 否则 AOD 里就停在半擦状态。
      */
     fun onEnterAod(black: Float) {
-        handler?.post {
+        val h = handler ?: return
+        h.post {
             if (runningKey == null) return@post
             aodActive = true
             // 进 AOD 只画锁屏份（桌面 leash 不可见），把解锁镜像关掉
             mirrorToDesk = false
-            dim = (1f - black.coerceIn(0f, 1f))
+            animateDim(h, 1f - black.coerceIn(0f, 1f))
             // 诊断（2026-11-07）：自定义 AOD 下 black=1.0 ⇒ dim=0（全黑），最容易暴露「不恢复」。
             HookRuntime.log(
                 "RASTER AOD 进入 black=${"%.2f".format(black)} dim=${"%.2f".format(dim)} " +
@@ -1684,15 +1705,50 @@ internal object RasterRenderer {
      * **不再「带过渡擦回归位点」**（2026-11-06）：进入 AOD 时已经归位到归位点，
      * 这里再 `armHomeWipe()` 会挂一个"等第一个运动方向"的待命，把退出后的**第一次转头吞掉**。
      */
+    /**
+     * 压暗渐变（2026-12-06 用户要求：光栅与空间壁纸**同一口径**）。
+     *
+     * 之前这里是硬切（`dim = 1 - black`），进 AOD 后接 `raiseLockedNow` 抬 alpha，
+     * 观感上是「一下就暗 / 也一下就亮」。改成 300ms、16ms 步进，与
+     * `SpatialRenderer.animateDimLocked` 完全一致。
+     *
+     * 代际号语义同 [aodHomeGen]：取消时自增，已在跑的 tick 比对失败后**直接退出、不写状态**。
+     */
+    private fun animateDim(h: Handler, target: Float, durationMs: Long = AOD_DIM_MS) {
+        val gen = ++dimGen
+        dimTick?.let { h.removeCallbacks(it) }
+        val from = dim
+        if (kotlin.math.abs(target - from) < 1e-4f) {
+            dimTick = null
+            return
+        }
+        val startAt = SystemClock.elapsedRealtime()
+        val tick = object : Runnable {
+            override fun run() {
+                if (gen != dimGen) return
+                val elapsed = SystemClock.elapsedRealtime() - startAt
+                val t = (elapsed.toFloat() / durationMs).coerceIn(0f, 1f)
+                dim = from + (target - from) * t
+                requestDraw(force = true)
+                // 主体层的 `uDim` 只在 onDraw 里写 —— 必须跟着逐帧重录，否则停在中间值。
+                runCatching { subjectRefreshDim() }
+                if (t < 1f) h.postDelayed(this, 16L) else dimTick = null
+            }
+        }
+        dimTick = tick
+        h.post(tick)
+    }
+
     fun onExitAod() {
-        handler?.post {
+        val h = handler ?: return
+        h.post {
             if (runningKey == null) return@post
             aodActive = false
             // 归位没跑完就退出 ⇒ 作废，别让它的 tick 落地又把自己冻回去。
             cancelAodHoming()
             aodFrozen = false
             unfreezeTransition()
-            dim = 1f
+            animateDim(h, 1f)
             // 诊断（2026-11-07）：确认退出回调真的到过、以及当时的冻结状态。
             HookRuntime.log(
                 "RASTER AOD 退出 dim→1.00 frozen=$aodFrozen " +
@@ -1709,6 +1765,9 @@ internal object RasterRenderer {
             // 放在 forceDraw 之前：写完 alpha 再补帧，一帧到位。
             raiseLockedNow("退出 AOD")
             forceDraw()
+            // 兜底（2026-12-06）：从应用前台灭屏时 fgPaused 是 true，重注册会被跳过；
+            // 主动踢一脚，让 resumeDrive 自己判断屏幕/重试（幂等）。
+            resumeDrive("退出 AOD")
             fullAod = false
         }
     }
@@ -2417,6 +2476,7 @@ internal object RasterRenderer {
 
     /** 画指定的一份（返回是否成功；失败计入 [swapErrors]）。 */
     private fun drawMount(m: Mount): Boolean {
+        if (!wallpaperLayers.acceptingLayers) return false
         // 诊断（2026-11-26）：原来的三个 `?: return false` 是**静默**的，日志里只看到
         // 「切换补帧 耗时 1ms」却不知道为什么。这里留痕（只在缺件时打，不刷屏）。
         val d = display
@@ -2764,6 +2824,11 @@ internal object RasterRenderer {
 
     private fun subjectResetAlpha() {
         if (videoMode) VideoSubjectOverlay.resetAlpha() else RasterOverlay.resetAlpha()
+    }
+
+    /** 压暗渐变期间同步重录主体层（`uDim` 只在 onDraw 里读）。 */
+    private fun subjectRefreshDim() {
+        if (videoMode) VideoSubjectOverlay.refreshDim() else RasterOverlay.refreshDim()
     }
 
     private fun subjectEnterAod() {

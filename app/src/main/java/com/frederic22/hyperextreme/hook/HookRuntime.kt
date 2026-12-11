@@ -10,6 +10,7 @@ import android.os.Process
 import android.os.SystemClock
 import com.frederic22.hyperextreme.data.MaskComposer
 import com.frederic22.hyperextreme.data.MaskPrefs
+import com.frederic22.hyperextreme.data.HookWallpaperControl
 import com.frederic22.hyperextreme.data.MaskProvider
 import com.frederic22.hyperextreme.data.MaskRole
 import com.frederic22.hyperextreme.data.MaskStore
@@ -133,6 +134,7 @@ internal object HookRuntime {
         val aliveActive: Boolean,
         /** 「Alive 壁纸基准」壁纸判据（空 = 尚未记录，检测时惰性补记）。 */
         val aliveWallpaperFp: String,
+        val hookWallpaperGenerations: LongArray,
     ) {
         /** 该角色在模块里设置了图片 —— 没有开关，设了就是生效。 */
         fun has(role: MaskRole): Boolean = role.id in present
@@ -299,6 +301,7 @@ internal object HookRuntime {
                 rasterWallpaperFp = data.getString(MaskProvider.KEY_RASTER_FP).orEmpty(),
                 aliveActive = data.getBoolean(MaskProvider.KEY_ALIVE_ACTIVE, false),
                 aliveWallpaperFp = data.getString(MaskProvider.KEY_ALIVE_FP).orEmpty(),
+                hookWallpaperGenerations = data.getLongArray(MaskProvider.KEY_HOOK_WALLPAPER_GENERATIONS) ?: LongArray(3),
             )
         }
 
@@ -656,26 +659,28 @@ internal object HookRuntime {
      */
     private fun checkSpatialBranch(context: Context, config: HookConfig, version: WallpaperVersion.Version) {
         val base = config.spatialWallpaperFp
+        val generation = config.hookWallpaperGenerations.getOrElse(HookWallpaperControl.Chain.SPATIAL.ordinal) { 0L }
         if (base.isEmpty() || base == MaskPrefs.FINGERPRINT_WEAK) {
             log("空间壁纸基准：首次记录（${version.detail}）")
-            updateSpatialFingerprint(context, version)
+            updateSpatialFingerprint(context, version, generation)
             return
         }
         if (version.value == base) return
         if (WallpaperVersion.kindOf(version.value) != WallpaperVersion.kindOf(base)) {
             log("空间壁纸基准：判据升级（${version.detail}），只更新基准不关闭")
-            updateSpatialFingerprint(context, version)
+            updateSpatialFingerprint(context, version, generation)
             return
         }
         log("空间壁纸：壁纸已变化（${version.detail}），自动关闭")
-        spatialAutoOffFromWallpaper(context, version.detail)
+        spatialAutoOffFromWallpaper(context, version.detail, generation)
     }
 
     /** 更新「空间壁纸基准」指纹（惰性补记 / 判据升级时用；不碰开关与指令号）。 */
-    private fun updateSpatialFingerprint(context: Context, version: WallpaperVersion.Version) {
+    private fun updateSpatialFingerprint(context: Context, version: WallpaperVersion.Version, generation: Long) {
         runCatching {
             val extras = Bundle().apply {
                 putString(MaskProvider.KEY_SPATIAL_FP, version.value)
+                putLong(MaskProvider.KEY_HOOK_WALLPAPER_GENERATION, generation)
             }
             context.contentResolver.call(
                 MaskProvider.configUri(),
@@ -694,19 +699,20 @@ internal object HookRuntime {
      */
     private fun checkRasterBranch(context: Context, config: HookConfig, version: WallpaperVersion.Version) {
         val base = config.rasterWallpaperFp
+        val generation = config.hookWallpaperGenerations.getOrElse(HookWallpaperControl.Chain.RASTER.ordinal) { 0L }
         if (base.isEmpty() || base == MaskPrefs.FINGERPRINT_WEAK) {
             log("光栅壁纸基准：首次记录（${version.detail}）")
-            updateRasterFingerprint(context, version)
+            updateRasterFingerprint(context, version, generation)
             return
         }
         if (version.value == base) return
         if (WallpaperVersion.kindOf(version.value) != WallpaperVersion.kindOf(base)) {
             log("光栅壁纸基准：判据升级（${version.detail}），只更新基准不关闭")
-            updateRasterFingerprint(context, version)
+            updateRasterFingerprint(context, version, generation)
             return
         }
         log("光栅壁纸：壁纸已变化（${version.detail}），自动关闭")
-        rasterAutoOffFromWallpaper(context, version.detail)
+        rasterAutoOffFromWallpaper(context, version.detail, generation)
     }
 
     /**
@@ -717,26 +723,28 @@ internal object HookRuntime {
      */
     private fun checkAliveBranch(context: Context, config: HookConfig, version: WallpaperVersion.Version) {
         val base = config.aliveWallpaperFp
+        val generation = config.hookWallpaperGenerations.getOrElse(HookWallpaperControl.Chain.ALIVE.ordinal) { 0L }
         if (base.isEmpty() || base == MaskPrefs.FINGERPRINT_WEAK) {
             log("Alive壁纸基准：首次记录（${version.detail}）")
-            updateAliveFingerprint(context, version)
+            updateAliveFingerprint(context, version, generation)
             return
         }
         if (version.value == base) return
         if (WallpaperVersion.kindOf(version.value) != WallpaperVersion.kindOf(base)) {
             log("Alive壁纸基准：判据升级（${version.detail}），只更新基准不关闭")
-            updateAliveFingerprint(context, version)
+            updateAliveFingerprint(context, version, generation)
             return
         }
         log("Alive壁纸：壁纸已变化（${version.detail}），自动关闭")
-        aliveAutoOffFromWallpaper(context, version.detail)
+        aliveAutoOffFromWallpaper(context, version.detail, generation)
     }
 
     /** 更新「Alive 壁纸基准」指纹（惰性补记 / 判据升级时用）。 */
-    private fun updateAliveFingerprint(context: Context, version: WallpaperVersion.Version) {
+    private fun updateAliveFingerprint(context: Context, version: WallpaperVersion.Version, generation: Long) {
         runCatching {
             val extras = Bundle().apply {
                 putString(MaskProvider.KEY_ALIVE_FP, version.value)
+                putLong(MaskProvider.KEY_HOOK_WALLPAPER_GENERATION, generation)
             }
             context.contentResolver.call(
                 MaskProvider.configUri(),
@@ -753,13 +761,13 @@ internal object HookRuntime {
      * 全部动作在 **provider 进程**里完成（改 prefs → 推系统属性 → toast），
      * 与 App 手动「取消应用」共用 `AliveControl.disable`。
      */
-    private fun aliveAutoOffFromWallpaper(context: Context, detail: String) {
+    private fun aliveAutoOffFromWallpaper(context: Context, detail: String, generation: Long) {
         runCatching {
             context.contentResolver.call(
                 MaskProvider.configUri(),
                 MaskProvider.METHOD_ALIVE_AUTO_OFF,
                 detail,
-                null,
+                Bundle().apply { putLong(MaskProvider.KEY_HOOK_WALLPAPER_GENERATION, generation) },
             )
             configAt = 0L
             configValue = null
@@ -769,10 +777,11 @@ internal object HookRuntime {
     }
 
     /** 更新「光栅壁纸基准」指纹（惰性补记 / 判据升级时用；不碰开关与指令号）。 */
-    private fun updateRasterFingerprint(context: Context, version: WallpaperVersion.Version) {
+    private fun updateRasterFingerprint(context: Context, version: WallpaperVersion.Version, generation: Long) {
         runCatching {
             val extras = Bundle().apply {
                 putString(MaskProvider.KEY_RASTER_FP, version.value)
+                putLong(MaskProvider.KEY_HOOK_WALLPAPER_GENERATION, generation)
             }
             context.contentResolver.call(
                 MaskProvider.configUri(),
@@ -786,16 +795,16 @@ internal object HookRuntime {
     /**
      * 「换壁纸 → 关闭空间壁纸」的收尾。
      *
-     * 全部动作在 **provider 进程**里完成（改 prefs → 推系统属性 → toast → 延迟重启壁纸进程），
+     * 全部动作在 **provider 进程**里完成（改 prefs → 推系统属性 → toast），
      * 与 App 手动关「关闭替换」共用 `SpatialControl.disable` —— 本进程只负责发起 + 失效 config 缓存。
      */
-    private fun spatialAutoOffFromWallpaper(context: Context, detail: String) {
+    private fun spatialAutoOffFromWallpaper(context: Context, detail: String, generation: Long) {
         runCatching {
             context.contentResolver.call(
                 MaskProvider.configUri(),
                 MaskProvider.METHOD_SPATIAL_AUTO_OFF,
                 detail,
-                null,
+                Bundle().apply { putLong(MaskProvider.KEY_HOOK_WALLPAPER_GENERATION, generation) },
             )
             configAt = 0L
             configValue = null
@@ -810,13 +819,13 @@ internal object HookRuntime {
      * 全部动作在 **provider 进程**里完成（改 prefs → 推系统属性 → toast），
      * 与 App 手动「取消应用」共用 `RasterControl.disable` —— 本进程只负责发起 + 失效 config 缓存。
      */
-    private fun rasterAutoOffFromWallpaper(context: Context, detail: String) {
+    private fun rasterAutoOffFromWallpaper(context: Context, detail: String, generation: Long) {
         runCatching {
             context.contentResolver.call(
                 MaskProvider.configUri(),
                 MaskProvider.METHOD_RASTER_AUTO_OFF,
                 detail,
-                null,
+                Bundle().apply { putLong(MaskProvider.KEY_HOOK_WALLPAPER_GENERATION, generation) },
             )
             configAt = 0L
             configValue = null

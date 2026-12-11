@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.data.AliveControl
+import com.frederic22.hyperextreme.data.AliveCrop
 import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.AliveItem
@@ -154,9 +155,7 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
         // 指向的卡已经不在了（被删 / 目录损坏）⇒ 清指针并关渲染器，不留幽灵状态
         var active = prefs.aliveActiveId
         if (active.isNotEmpty() && list.none { it.id == active }) {
-            prefs.setAliveActiveId(null)
-            prefs.setAliveWallpaperFp("")
-            AliveFlag.push(false, null)
+            AliveControl.disable(ctx, null)
             active = ""
             activeId = ""
         }
@@ -179,7 +178,7 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
 
     LaunchedEffect(loaded, items, activeId) {
         if (loaded && activeId.isNotEmpty() && items.none { it.id == activeId }) {
-            prefs.setAliveActiveId(null)
+            AliveControl.disable(ctx, null)
             activeId = ""
         }
     }
@@ -305,7 +304,7 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
         focused = 0
         items = emptyList()
         prefs.setAliveGroupOrder(emptyList())
-        prefs.setAliveActiveId(null)
+        AliveControl.disable(ctx, null)
         scope.launch {
             val n = withContext(Dispatchers.IO) { AliveStore.deleteAll(ctx) }
             reload++
@@ -313,7 +312,7 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
         }
     }
 
-    val screen = rememberScreenSizePx()
+    val screen = remember(ctx) { AliveCrop.screenSize(ctx) }
     val density = LocalDensity.current
     val cardWidthDp: Dp = with(density) { (screen.width * CARD_WIDTH_RATIO).toDp() }
     val buttonWidth: Dp = cardWidthDp * 5f / 6f
@@ -336,6 +335,7 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
                     CoverItem(
                         id = it.id,
                         cover = it.coverFile,
+                        aliveCrop = it.coverCrop,
                         // 状态胶囊（2026-11-13 用户要求）：息屏样式 = 启航（自转圆球）/ 留光（相纸）。
                         // 判据就是组里存的 `style`，默认 `STYLE_QIHANG`。
                         badge = if (it.style == AliveStore.STYLE_LIUGUANG) "留光" else "启航",
@@ -436,6 +436,9 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
         // 关 = 整层压掉（旧壁纸的人像不能浮在新图上）。
         // Alive 只有 LSPosed 一条链 ⇒ 不存在"服务模式置灰"那档。
         var lockDepth by remember { mutableStateOf(prefs.aliveLockDepth) }
+        // 「非全屏 AOD 连续过渡」（2026-12-07 用户要求，默认开）：桌面按电源键时让系统
+        // 跳过 ~720ms 纯黑渐隐、直接走 AOD 联动动画。副作用未知，出问题关掉即可。
+        var deskAod by remember { mutableStateOf(prefs.aliveDeskAodOn) }
         Card(
             modifier = Modifier
                 .fillMaxWidth()
@@ -443,12 +446,31 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
             insideMargin = PaddingValues(0.dp),
         ) {
             SwitchRow(
-                title = "Alive 壁纸锁屏景深",
+                title = "Alive壁纸锁屏景深",
                 checked = lockDepth,
                 onCheckedChange = { on ->
                     lockDepth = on
                     prefs.setAliveLockDepth(on)
                     // 与光栅同一条提示：生效中改开关要等下一次「应用」才下发。
+                    if (activeId.isNotEmpty()) {
+                        Toast.makeText(
+                            ctx,
+                            "应用范围将在下一次应用时生效",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                },
+            )
+            // 「非全屏 AOD 连续过渡」：与上面同一张卡（用户要求放在锁屏景深下面）。
+            // 改完立即推属性；`AliveDesktopAod.refresh()` 会在下次 startInternal 时读新值。
+            SwitchRow(
+                title = "非全屏AOD连续过渡",
+                summary = "如果该选项造成系统行为异常，请关闭",
+                checked = deskAod,
+                onCheckedChange = { on ->
+                    deskAod = on
+                    prefs.setAliveDeskAodOn(on)
+                    com.frederic22.hyperextreme.data.AliveFlag.pushDeskAod(on)
                     if (activeId.isNotEmpty()) {
                         Toast.makeText(
                             ctx,

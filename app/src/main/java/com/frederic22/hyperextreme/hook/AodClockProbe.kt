@@ -25,7 +25,19 @@ import kotlin.math.abs
  * ⚠️ `Class.forName("com.miui.aod.AODView", 宿主loader)` 找不到 —— AOD 的类由它自己的
  * classloader 加载（SystemUI 只是把 View 树 inflate 进自己的窗口）。所以判据走**实例类名**。
  *
- * 量不到就保持 [AliveGlCore.AOD_Y]（0.335，上游默认值）。
+ * 量不到就保持 [AliveGlCore.AOD_Y]（0.15，对应屏高 35% 的默认球心）。
+ *
+ * ## 现状（2026-12-09 更正，代码未动）
+ *
+ * * **测量（球心对齐时钟）已停用**：2026-11-22 用户拍板 —— 球心会从默认 35% 瞬移到
+ *   26.65%（差 8.35% 屏高，肉眼可见「先在一个位置、120ms 后瞬移」）。
+ *   `AliveRenderer.AOD_CLOCK_FOLLOW = false`、`AliveGlCore.stateFor(0)` 固定 `AOD_Y`
+ *   ⇒ 本类的取值照写，但**画面不读**。**计划以后复活**（稳定后一次性对齐 + 补间），
+ *   所以测量这段不要删。
+ * * **[isCandidate] 仍在生效，且是必需项**：`HookEntry` 的通用
+ *   `View#onAttachedToWindow` 靠它认出 AOD 宿主，紧接着调
+ *   `AliveAodHost.onAodViewAttached(view)`（修「从桌面进 AOD 全黑」）。
+ *   ⇒ **整个文件不能删**（2026-11-08 写的「验证完一起删」已作废）。
  */
 internal object AodClockProbe {
 

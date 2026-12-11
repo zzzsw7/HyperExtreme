@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.view.View
 import androidx.activity.ComponentActivity
+import android.util.Size
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -131,6 +132,7 @@ internal fun PreviewCardScaffold(
     onBack: () -> Unit,
     onConfirm: () -> Unit,
     modifier: Modifier = Modifier,
+    screen: Size? = null,
     /** 卡片底 → action 区顶的间距。默认 [CARD_ACTION_GAP]，视频裁剪页传 [TRIM_ACTION_GAP]。 */
     actionGap: Dp = CARD_ACTION_GAP,
     /** 底部按钮区（居中）。放在 `cardContent` 之前，让尾随 lambda 归卡片内容。 */
@@ -140,7 +142,7 @@ internal fun PreviewCardScaffold(
 ) {
     val view = LocalView.current
     val density = LocalDensity.current
-    val screen = rememberScreenSizePx()
+    val screenSize = screen ?: rememberScreenSizePx()
 
     applyStatusBarHidden(view)
     DisposableEffect(Unit) {
@@ -154,11 +156,11 @@ internal fun PreviewCardScaffold(
         WindowInsets.statusBarsIgnoringVisibility.asPaddingValues().calculateTopPadding()
     }
 
-    val cardWPx = screen.width * PREVIEW_CARD_RATIO
-    val cardHPx = screen.height * PREVIEW_CARD_RATIO
+    val cardWPx = screenSize.width * PREVIEW_CARD_RATIO
+    val cardHPx = screenSize.height * PREVIEW_CARD_RATIO
     val cardW: Dp = with(density) { cardWPx.toDp() }
     val cardH: Dp = with(density) { cardHPx.toDp() }
-    val radiusPx = rememberCardRadiusPx(cardWPx, screen.width.toFloat())
+    val radiusPx = rememberCardRadiusPx(cardWPx, screenSize.width.toFloat())
     val radius: Dp = with(density) { radiusPx.toDp() }
     val shape = remember(radius) { SquircleShape(radius) }
 

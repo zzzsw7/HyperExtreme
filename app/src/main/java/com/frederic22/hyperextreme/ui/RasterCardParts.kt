@@ -6,6 +6,8 @@ import android.util.Size
 import android.view.RoundedCorner
 import android.view.View
 import android.view.WindowManager
+import com.frederic22.hyperextreme.data.CoverBitmap
+import com.frederic22.hyperextreme.spatial.SpatialCrop
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -52,7 +54,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import com.frederic22.hyperextreme.data.RasterStore
 import com.frederic22.hyperextreme.ui.icons.AddIcon
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -223,11 +224,16 @@ internal fun rememberCardRadiusPx(cardWidthPx: Float, screenWidthPx: Float): Flo
 
 /** 卡片封面：异步解码、离开组合即释放（懒加载列表会回收不可见的 item）。 */
 @Composable
-internal fun rememberCover(file: File?, src: RectF? = null): Bitmap? {
-    // key 必须带上 src：crop 改了要重新解码，否则卡片仍显示旧裁剪（2026-11-05）。
-    val key = (file?.absolutePath ?: "") + "|" + (src?.toShortString() ?: "")
-    val bmp by produceState<Bitmap?>(initialValue = null, key) {
-        value = file?.let { withContext(Dispatchers.IO) { RasterStore.decodeCard(it, src) } }
+internal fun rememberCover(
+    file: File?,
+    output: Size,
+    src: RectF? = null,
+    aliveCrop: SpatialCrop.Crop? = null,
+): Bitmap? {
+    val bmp by produceState<Bitmap?>(initialValue = null, file, output, src, aliveCrop) {
+        value = withContext(Dispatchers.IO) {
+            file?.let { CoverBitmap.decode(it, output, src, aliveCrop) }
+        }
     }
     return bmp
 }
@@ -539,7 +545,14 @@ internal fun CardImage(bitmap: Bitmap?, modifier: Modifier = Modifier) {
  *
  * 为什么不能用 `RoundedCornerShape`：miuix 的 `Button` 本体是 `squircleSurface`（SDF 平滑圆角）
  * 画的，而 `textureBlur(shape = …)` 收普通 Compose `Shape` —— 普通圆角会让玻璃在四角
- * **鼓出来一点**（2026-11-04 用户指出）。`extension = 0f` 与 miuix 内部调用一致。
+ * **鼓出来一点**（2026-11-04 用户指出）。
+ *
+ * ⚠️ 下面传的 `extension = 0f` **不是实际生效值**（2026-12-05 修正）：rc04 的
+ * `sanitizeExtension()` 会把它夹进 `SquircleDefaults.ExtensionMin(1f)..ExtensionMax(2f)`
+ * ⇒ 真正生效的是 `extension = 1f`，即「有效角半径 = 传入的 corner × 1.0」。
+ * 这一档**仍然是 squircle**（贝塞尔 handle 取 `1 - SQUIRCLE_CONTROL ≈ 0.357`），只有角尺寸越过
+ * `min(宽, 高) / 2 × BLEND_THRESHOLD_RATIO(≈0.785)` 才向标准圆弧混合 —— 别把它理解成「关掉平滑」；
+ * 真要普通圆角只能 `squircleEnabled = false`。
  */
 internal class SquircleShape(private val corner: Dp) : Shape {
     override fun createOutline(

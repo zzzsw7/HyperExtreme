@@ -105,8 +105,8 @@ internal object SpatialAod {
                     // 「启航」的小球根本看不见（真机日志 black=1.00 / dim=0.00 已证实）。
                     //
                     // 只拦 Alive 这一条：四条壁纸链互斥，此刻空间 / 光栅不可能在跑；
-                    // 而 Alive 需要 AOD 持续自转，本来就不能让系统把壁纸压没。
-                    if (show == false && AliveRenderer.isRunning()) {
+                    // Alive 自己显示时保留 AOD 动画。音乐封面接管时由系统压黑。
+                    if (show == false && AliveRenderer.isRunning() && !Coexist.musicCoverOn) {
                         runCatching { AliveRenderer.onEnterAod(black ?: 1f) }
                         log(
                             "Alive 在跑 ⇒ 拦下 doWallpaperBlackAnim（不压黑，" +

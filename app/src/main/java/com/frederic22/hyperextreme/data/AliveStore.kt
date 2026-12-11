@@ -4,7 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.AtomicFile
 import android.util.Log
+import android.util.Size
+import com.frederic22.hyperextreme.spatial.SpatialCrop
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.security.MessageDigest
@@ -45,12 +49,17 @@ internal data class AliveItem(
      * 换了样式也不刷新。带上版本号才能真正区分「同一路径下的新内容」。
      */
     val aodVer: Long = 0L,
+    val lockCrop: SpatialCrop.Crop = SpatialCrop.DEFAULT,
+    val desktopCrop: SpatialCrop.Crop = SpatialCrop.DEFAULT,
+    val desktopBlur: Boolean = false,
 ) {
     /** 卡片流封面用锁屏图（桌面通常同源或没有）。 */
     val coverFile: File? get() = lock ?: desktop
 
-    /** 实际生效的桌面图：开了「桌面与锁屏一致」就是锁屏那张。 */
-    val effectiveDesktop: File? get() = if (followLock) lock else (desktop ?: lock)
+    val coverCrop: SpatialCrop.Crop get() = if (lock != null) lockCrop else desktopCrop
+
+    /** 桌面取景始终独立，开「一致」只选择锁屏源图。 */
+    val desktopSource: File? get() = if (followLock) lock else desktop
 
     /**
      * AOD 实际用哪张图算预览。
@@ -59,7 +68,8 @@ internal data class AliveItem(
      * 就是 `null` —— UI 显示「新建」卡、不生成预览。别拿锁屏图兜底，
      * 那会让「新建卡」和「实际画面」对不上。
      */
-    val effectiveAodSrc: File? get() = if (aodFollowLock) lock else aodSrc
+    val aodUsesLock: Boolean get() = style == AliveStore.STYLE_QIHANG || aodFollowLock
+    val effectiveAodSrc: File? get() = if (aodUsesLock) lock else aodSrc
 
     /** AOD 卡能不能点（只有「留光 + 关一致」才允许给 AOD 单独选图）。 */
     val aodPickable: Boolean get() = style == AliveStore.STYLE_LIUGUANG && !aodFollowLock
@@ -77,6 +87,7 @@ internal data class AliveItem(
     val imageVer: String
         get() = listOfNotNull(lock, desktop, aodSrc, aod, lockSubject, lockMask)
             .joinToString("|") { it.name }
+            .plus("|$followLock|$aodFollowLock|$lockCrop|$desktopCrop|$desktopBlur")
             .hashCode().toUInt().toString(16)
 
     /** 有锁屏图才谈得上渲染（AOD 层与转场均以它为源）。 */
@@ -114,7 +125,7 @@ internal object AliveStore {
     private const val TAG = "HX-ALIVE"
     private const val ROOT = "alive"
     private const val META = "meta.json"
-    private const val META_VERSION = 3
+    private const val META_VERSION = 5
     private const val PREFIX_LOCK = "lock_"
     private const val PREFIX_DESK = "desk_"
 
@@ -179,6 +190,14 @@ internal object AliveStore {
         return item
     }
 
+    /** 旧版跟随锁屏时实际显示锁屏区域，升级时把这份区域交给桌面。 */
+    fun readDesktopCrop(meta: JSONObject): SpatialCrop.Crop =
+        if (meta.optInt("version") < META_VERSION && meta.optBoolean("followLock", false)) {
+            AliveCrop.read(meta, "lockCrop")
+        } else {
+            AliveCrop.read(meta, "desktopCrop")
+        }
+
     fun load(dir: File): AliveItem? = runCatching {
         val meta = File(dir, META)
         if (!meta.isFile) return null
@@ -204,6 +223,9 @@ internal object AliveStore {
             style = o.optInt("style", STYLE_QIHANG),
             aodFollowLock = o.optBoolean("aodFollowLock", true),
             aodSrc = slot("aodSrc"),
+            lockCrop = AliveCrop.read(o, "lockCrop"),
+            desktopCrop = readDesktopCrop(o),
+            desktopBlur = o.optBoolean("desktopBlur", false),
         )
     }.getOrNull()
 
@@ -234,9 +256,15 @@ internal object AliveStore {
         File(item.dir, name).writeBytes(bytes)
 
         val next = if (slot == Slot.LOCK) {
-            item.copy(lock = File(item.dir, name), lockSubject = null, lockMask = null)
+            item.copy(
+                lock = File(item.dir, name),
+                lockSubject = null,
+                lockMask = null,
+                lockCrop = SpatialCrop.DEFAULT,
+                desktopCrop = if (item.followLock) SpatialCrop.DEFAULT else item.desktopCrop,
+            )
         } else {
-            item.copy(desktop = File(item.dir, name))
+            item.copy(desktop = File(item.dir, name), desktopCrop = SpatialCrop.DEFAULT)
         }
         writeMeta(next)
         next
@@ -251,9 +279,15 @@ internal object AliveStore {
             if (f.isFile && f.name.startsWith(prefix)) f.delete()
         }
         val next = if (slot == Slot.LOCK) {
-            item.copy(lock = null, lockSubject = null, lockMask = null)
+            item.copy(
+                lock = null,
+                lockSubject = null,
+                lockMask = null,
+                lockCrop = SpatialCrop.DEFAULT,
+                desktopCrop = if (item.followLock) SpatialCrop.DEFAULT else item.desktopCrop,
+            )
         } else {
-            item.copy(desktop = null)
+            item.copy(desktop = null, desktopCrop = SpatialCrop.DEFAULT)
         }
         writeMeta(next)
         return next
@@ -350,6 +384,9 @@ internal object AliveStore {
                     item.lockMask?.let { put("lockMask", it.name) }
                     put("style", item.style)
                     put("aodFollowLock", item.aodFollowLock)
+                    put("lockCrop", JSONArray(AliveCrop.encode(item.lockCrop)))
+                    put("desktopCrop", JSONArray(AliveCrop.encode(item.desktopCrop)))
+                    put("desktopBlur", item.desktopBlur)
                     item.aodSrc?.let { put("aodSrc", it.name) }
                 }.toString(),
             )
@@ -381,6 +418,23 @@ internal object AliveStore {
             BitmapFactory.Options().apply { inSampleSize = sample },
         )
     }.getOrNull()
+
+    fun decodeCropped(
+        file: File,
+        crop: SpatialCrop.Crop,
+        screen: Size,
+        previewWidth: Int,
+        blurRadius: Int = 0,
+    ): Bitmap? {
+        val raw = decode(file, previewWidth) ?: return null
+        val framed = if (blurRadius > 0) {
+            AliveDesktopBlur.render(raw, crop, screen, previewWidth, blurRadius)
+        } else {
+            AliveCrop.preview(raw, crop, screen, previewWidth)
+        }
+        if (framed !== raw) raw.recycle()
+        return framed
+    }
 
     private fun newId(ctx: Context): String {
         var id = System.currentTimeMillis().toString()
@@ -473,9 +527,16 @@ internal object AliveStore {
                 Slot.LOCK -> {
                     // 图换了，旧的景深附属与 AOD 预览必然对不上
                     drop(item.lockSubject); drop(item.lockMask); drop(item.aod)
-                    item.copy(lock = f, lockSubject = null, lockMask = null, aod = null)
+                    item.copy(
+                        lock = f,
+                        lockSubject = null,
+                        lockMask = null,
+                        lockCrop = SpatialCrop.DEFAULT,
+                        desktopCrop = if (item.followLock) SpatialCrop.DEFAULT else item.desktopCrop,
+                        aod = null,
+                    )
                 }
-                Slot.DESKTOP -> item.copy(desktop = f)
+                Slot.DESKTOP -> item.copy(desktop = f, desktopCrop = SpatialCrop.DEFAULT)
                 // AOD 源图换了只需重算预览，跟锁屏无关
                 Slot.AOD -> {
                     drop(item.aod)
@@ -504,14 +565,17 @@ internal object AliveStore {
                     // ⚠️ AOD 只有「与锁屏一致」时才是**从锁屏算出来的派生图**，那才连带删。
                     //    「留光 + 关一致」时 AOD 是用户自己选的图（走 `aodSrc`），
                     //    删锁屏不该把它一起带走（2026-11-09 用户报「删除锁屏导致 aod 被一起删除」）。
-                    if (item.aodFollowLock) {
-                        drop(item.aod)
-                        item.copy(lock = null, lockSubject = null, lockMask = null, aod = null)
-                    } else {
-                        item.copy(lock = null, lockSubject = null, lockMask = null)
-                    }
+                    if (item.aodUsesLock) drop(item.aod)
+                    item.copy(
+                        lock = null,
+                        lockSubject = null,
+                        lockMask = null,
+                        lockCrop = SpatialCrop.DEFAULT,
+                        desktopCrop = if (item.followLock) SpatialCrop.DEFAULT else item.desktopCrop,
+                        aod = if (item.aodUsesLock) null else item.aod,
+                    )
                 }
-                Slot.DESKTOP -> item.copy(desktop = null)
+                Slot.DESKTOP -> item.copy(desktop = null, desktopCrop = SpatialCrop.DEFAULT)
                 Slot.AOD -> {
                     drop(item.aod)
                     item.copy(aodSrc = null, aod = null)
@@ -519,6 +583,15 @@ internal object AliveStore {
             }
             item = next
             return next
+        }
+
+        fun setCrop(slot: Slot, crop: SpatialCrop.Crop, desktopBlur: Boolean = item.desktopBlur): AliveItem {
+            item = when (slot) {
+                Slot.LOCK -> item.copy(lockCrop = crop)
+                Slot.DESKTOP -> item.copy(desktopCrop = crop, desktopBlur = desktopBlur)
+                Slot.AOD -> error("AOD 没有独立的显示区域编辑入口")
+            }
+            return item
         }
 
         fun setFollowLock(follow: Boolean): AliveItem =
@@ -549,14 +622,16 @@ internal object AliveStore {
                 drop(item.aod)
                 return item.copy(aod = null, aodVer = item.aodVer + 1).also { item = it }
             }
-            val tmp = own(File(item.dir, AOD_NAME + TMP))
-            val ok = runCatching {
-                tmp.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            }.isSuccess
+            val tmp = File(item.dir, AOD_NAME + TMP)
+            val atomic = AtomicFile(tmp)
+            val output = runCatching { atomic.startWrite() }.getOrElse { return item }
+            val ok = runCatching { bmp.compress(Bitmap.CompressFormat.PNG, 100, output) }.getOrDefault(false)
             if (!ok) {
-                added.remove(tmp)
+                atomic.failWrite(output)
                 return item
             }
+            atomic.finishWrite(output)
+            own(tmp)
             // 旧预览登记为「不再引用」，但**不物理删** —— 卡片此刻还在显示它，
             // 等新图写盘完成后由 `Crossfade` 交叉过渡（`commit` 时它会因为同名被 keep 掉）。
             drop(item.aod)

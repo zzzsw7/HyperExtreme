@@ -1,6 +1,9 @@
 package com.frederic22.hyperextreme.spatial
 
 import android.content.Context
+import android.graphics.RectF
+import android.util.Size
+import com.frederic22.hyperextreme.hook.SpatialGlCore
 import org.json.JSONObject
 import java.io.File
 
@@ -40,6 +43,17 @@ internal object SpatialCrop {
         val cy: Float = 0.5f,
         val zoom: Float = 1f,
     )
+
+    /** 封面用球面预览在中心时的可见范围，保留现有的居中铺满默认图。 */
+    fun coverSource(crop: Crop, aspect: Float, screen: Size): RectF? {
+        if (crop == DEFAULT) return null
+        val layerW = 1000
+        val layerH = (layerW / aspect.coerceAtLeast(0.01f)).toInt().coerceAtLeast(1)
+        val geometry = SpatialGlCore.geometry(screen.width, screen.height, layerW, layerH)
+        val halfW = geometry.visibleHalfX / crop.zoom
+        val halfH = geometry.visibleHalfY / crop.zoom
+        return RectF(crop.cx - halfW, crop.cy - halfH, crop.cx + halfW, crop.cy + halfH)
+    }
 
     /** 缓存目录里的文件名（跟着 `files/spatial/<key>/` 一起删，天然按图独立）。 */
     private const val NAME = "crop.json"

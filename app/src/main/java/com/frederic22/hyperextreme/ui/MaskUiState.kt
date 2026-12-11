@@ -16,6 +16,7 @@ import androidx.compose.runtime.setValue
 import com.frederic22.hyperextreme.data.AliveControl
 import com.frederic22.hyperextreme.data.AppRestarter
 import com.frederic22.hyperextreme.data.ActivationState
+import com.frederic22.hyperextreme.data.AodEffectFlag
 import com.frederic22.hyperextreme.data.LogoFlag
 import com.frederic22.hyperextreme.data.LogoStore
 import com.frederic22.hyperextreme.data.MaskPrefs
@@ -76,6 +77,9 @@ class MaskUiState(
 
     /** 设置页「锁屏修改 → 使自定义锁屏按钮显示在上层」（作用到 SystemUI 的开关之一）。 */
     var lockScreenButtonOnTop by mutableStateOf(prefs.lockScreenButtonOnTop)
+
+    /** 「AOD 壁纸模糊」主开关（作用到 `com.android.systemui`，默认关）。 */
+    var aodEffectOn by mutableStateOf(prefs.aodEffectOn)
 
     // ─────────────────────── LOGO 调整（2026-12-02） ───────────────────────
 
@@ -480,13 +484,11 @@ class MaskUiState(
         AliveControl.disable(
             context,
             "检测到HyperExtreme更新，Alive壁纸已自动关闭",
-            restartProcess = true,
         )
         RasterControl.disable(context, "检测到HyperExtreme更新，光栅壁纸已自动关闭")
         SpatialControl.disable(
             context,
             "检测到HyperExtreme更新，空间壁纸已自动关闭",
-            restartProcess = true,
         )
     }
 
@@ -757,6 +759,18 @@ class MaskUiState(
     fun applyLockScreenButtonOnTop(value: Boolean) {
         lockScreenButtonOnTop = value
         prefs.setLockScreenButtonOnTop(value)
+    }
+
+    /**
+     * 切换「AOD 壁纸模糊」。
+     *
+     * 写 prefs + 推属性（SystemUI 读不到模块私有 prefs）。**不需要重启任何进程**：
+     * `hook/AodBlur` 在 AOD 进出（`MiuiDozeService#onDreamingStarted/Stopped`）时现读属性。
+     */
+    fun applyAodEffectOn(value: Boolean) {
+        aodEffectOn = value
+        prefs.setAodEffectOn(value)
+        AodEffectFlag.push(value)
     }
 
     /** 切换「强制锁屏元素深浅模式」主开关。 */

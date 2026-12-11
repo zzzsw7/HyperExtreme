@@ -55,8 +55,12 @@ import androidx.compose.ui.unit.dp
 import com.frederic22.hyperextreme.R
 import com.frederic22.hyperextreme.aicr.AicrVision
 import com.frederic22.hyperextreme.data.AliveItem
+import com.frederic22.hyperextreme.data.AliveCrop
+import com.frederic22.hyperextreme.data.AliveDesktopBlur
 import com.frederic22.hyperextreme.data.AlivePreview
 import com.frederic22.hyperextreme.data.AliveStore
+import com.frederic22.hyperextreme.spatial.SpatialCrop
+import java.io.File
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.RasterStore
 import com.frederic22.hyperextreme.ui.nav.NavBarBottomGap
@@ -163,55 +167,56 @@ internal fun AliveGroupSheet(
         closed = false
     }
 
-    // 三个槽的封面：**按文件路径分槽判定**，只有真的换了图才重解码。
-    //
-    // ⚠️ 之前是「四个 key 任一变化就三张一起重解码」（2026-11-09 用户报「切『桌面与锁屏一致』时
-    //    AOD 与锁屏卡会闪一下」）：`followLock` 一变，锁屏 / AOD 的文件**根本没换**，
-    //    却拿到了新的 `Bitmap` 对象 ⇒ `Crossfade(targetState = bitmap)` 按对象比较，
-    //    会重播一次 150ms 交叉 —— 观感就是闪。
-    //
-    // ⚠️ 桌面卡**不能**用 `effectiveDesktop`（那个在没导图时会回落到锁屏图，
-    // 是给渲染器兜底的语义）。关着「桌面与锁屏一致」时它必须显示自己的图或
-    // 「新建」卡，否则用户会看到「关了开关桌面还跟着锁屏变」（2026-11-08 反馈）。
-    var lockFile by remember { mutableStateOf<String?>(null) }
-    var deskFile by remember { mutableStateOf<String?>(null) }
+    // 各槽按源图及取景各自缓存，修改桌面不会重解锁屏和 AOD。
+    val screen = remember(ctx) { AliveCrop.screenSize(ctx) }
+    val blurRadius = remember(ctx) { AliveDesktopBlur.maxRadiusPx(ctx) }
+    var lockKeyCached by remember { mutableStateOf<Pair<File, SpatialCrop.Crop>?>(null) }
+    var deskKeyCached by remember { mutableStateOf<Triple<File, SpatialCrop.Crop, Int>?>(null) }
+    var deskFadeMs by remember { mutableStateOf(COVER_FADE_MS) }
     var aodFile by remember { mutableStateOf<String?>(null) }
     // AOD 预览的版本号（见 `AliveItem.aodVer`）：草稿期预览写的是**固定名** `aod.png.draft`，
     // 路径不变 ⇒ 只看路径永远发现不了「内容换了」。切样式时靠它触发重解码。
     var aodVer by remember { mutableStateOf(-1L) }
     LaunchedEffect(
         working?.lock, working?.desktop, working?.aod, working?.aodVer, working?.followLock,
+        working?.lockCrop, working?.desktopCrop, working?.desktopBlur, screen, blurRadius,
     ) {
         val g = working ?: return@LaunchedEffect
-        // 开了「一致」时桌面那份就是锁屏图（同一个文件 ⇒ 同一个 Bitmap 实例）
-        val lockKey = g.lock?.absolutePath
-        val deskKey = if (g.followLock) lockKey else g.desktop?.absolutePath
+        val lockKey = g.lock?.let { it to g.lockCrop }
+        val deskKey = g.desktopSource?.let {
+            Triple(it, g.desktopCrop, if (g.desktopBlur) blurRadius else 0)
+        }
         val aodKey = g.aod?.absolutePath
-        withContext(Dispatchers.IO) {
-            if (lockKey != lockFile) {
-                lockBmp = g.lock?.let { AliveStore.decode(it, 720) }
-                lockFile = lockKey
+        if (lockKey != lockKeyCached) {
+            lockBmp = withContext(Dispatchers.IO) {
+                lockKey?.let { (file, crop) -> AliveStore.decodeCropped(file, crop, screen, 480) }
             }
-            if (deskKey != deskFile) {
-                deskBmp = when {
-                    deskKey == null -> null
-                    deskKey == lockKey -> lockBmp
-                    else -> g.desktop?.let { AliveStore.decode(it, 720) }
+            lockKeyCached = lockKey
+        }
+        if (deskKey != deskKeyCached) {
+            val old = deskKeyCached
+            val next = when {
+                deskKey == null -> null
+                deskKey.third == 0 && (deskKey.first to deskKey.second) == lockKey -> lockBmp
+                else -> withContext(Dispatchers.IO) {
+                    AliveStore.decodeCropped(deskKey.first, deskKey.second, screen, 480, deskKey.third)
                 }
-                deskFile = deskKey
             }
-            if (aodKey != aodFile || g.aodVer != aodVer) {
-                aodBmp = g.aod?.let { AliveStore.decode(it, 720) }
-                aodFile = aodKey
-                aodVer = g.aodVer
-            }
+            deskFadeMs = if (old != null && deskKey != null &&
+                old.first == deskKey.first && old.third != deskKey.third
+            ) AliveDesktopBlur.FADE_MS else COVER_FADE_MS
+            deskBmp = next
+            deskKeyCached = deskKey
+        }
+        if (aodKey != aodFile || g.aodVer != aodVer) {
+            aodBmp = withContext(Dispatchers.IO) { g.aod?.let { AliveStore.decode(it, 720) } }
+            aodFile = aodKey
+            aodVer = g.aodVer
         }
         // ⚠️ **不要 recycle 旧的**：Compose 的 `asImageBitmap()` 仍持有引用，
         // 旧的被回收后下一次绘制直接抛「trying to use a recycled bitmap」。
         // 720 短边的几张小图交给 GC 就行，一次浮页最多重解三四回。
     }
-
-    val screen = rememberScreenSizePx()
 
     /**
      * 卡片流的滚动位置 —— **必须提到 `WindowBottomSheet` 外面**（2026-11-09 用户报
@@ -230,30 +235,65 @@ internal fun AliveGroupSheet(
      * 算法看 [AliveItem.style]：启航画圆球、留光画相片。
      * 源为空（留光 + 关一致 + 还没选图）时把预览清掉，卡片回到「新建」态。
      */
-    suspend fun regenerateAod(item: AliveItem) {
-        val d = draft ?: return
+    suspend fun regenerateAod(item: AliveItem): Boolean {
+        val d = draft ?: return false
         val srcFile = item.effectiveAodSrc
         if (srcFile == null) {
             working = withContext(Dispatchers.IO) { d.setAod(null) }
-            return
+            return true
         }
         generating = true
-        val preview = withContext(Dispatchers.IO) {
-            val src = AliveStore.decode(srcFile, 1080)
-            val out = src?.let {
-                if (item.style == AliveStore.STYLE_LIUGUANG) {
-                    AlivePreview.renderLiuguang(it, screen.width, screen.height)
-                } else {
-                    AlivePreview.render(it, screen.width, screen.height)
+        try {
+            val crop = if (item.aodUsesLock) item.lockCrop else SpatialCrop.DEFAULT
+            val preview = withContext(Dispatchers.IO) {
+                val src = AliveStore.decode(srcFile, 1080) ?: return@withContext null
+                try {
+                    if (item.style == AliveStore.STYLE_LIUGUANG) {
+                        AlivePreview.renderLiuguang(ctx.assets, src, screen, crop)
+                    } else {
+                        AlivePreview.render(src, screen, crop)
+                    }
+                } finally {
+                    src.recycle()
+                }
+            } ?: return false
+            val next = try {
+                withContext(Dispatchers.IO) { d.setAod(preview) }
+            } finally {
+                preview.recycle()
+            }
+            working = next
+            return next.aodVer != item.aodVer && next.aod != null
+        } finally {
+            generating = false
+        }
+    }
+
+    val cropEditor = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK || closed || !show) {
+            return@rememberLauncherForActivityResult
+        }
+        val selection = HomeBgCropActivity.aliveSelection(result.data) ?: return@rememberLauncherForActivityResult
+        val d = draft ?: return@rememberLauncherForActivityResult
+        val current = working ?: return@rememberLauncherForActivityResult
+        val lockSlot = selection.slot == AliveStore.Slot.LOCK
+        val file = if (lockSlot) current.lock else current.desktopSource
+        val oldCrop = if (lockSlot) current.lockCrop else current.desktopCrop
+        val blurChanged = !lockSlot && current.desktopBlur != selection.desktopBlur
+        if (selection.file != file || (selection.crop == oldCrop && !blurChanged)) {
+            return@rememberLauncherForActivityResult
+        }
+        val next = d.setCrop(selection.slot, selection.crop, selection.desktopBlur)
+        if (lockSlot && next.aodUsesLock) {
+            scope.launch {
+                if (!regenerateAod(next)) {
+                    working = d.setCrop(selection.slot, oldCrop)
+                    AppToast.show(ctx, "无法更新 AOD 预览")
                 }
             }
-            src?.recycle()
-            out
+        } else {
+            working = next
         }
-        val next = withContext(Dispatchers.IO) { d.setAod(preview) }
-        preview?.recycle()
-        working = next
-        generating = false
     }
 
     /**
@@ -294,6 +334,15 @@ internal fun AliveGroupSheet(
     }
     val aodPicker = rememberLauncherForActivityResult(ImagePick.One()) { r ->
         handlePick(AliveStore.Slot.AOD, ImagePick.consume(ctx, r).firstOrNull())
+    }
+
+    fun openLockSlot(item: AliveItem?) {
+        val file = item?.lock
+        if (file == null) {
+            lockPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } else {
+            cropEditor.launch(HomeBgCropActivity.aliveIntent(ctx, file, AliveStore.Slot.LOCK, item.lockCrop))
+        }
     }
 
     /**
@@ -399,7 +448,7 @@ internal fun AliveGroupSheet(
      * 应该像光栅一样更改要点击右上角确认才生效」。
      */
     fun close() {
-        if (closed) return
+        if (closed || generating) return
         closed = true
         val d = draft
         val g = working
@@ -426,6 +475,7 @@ internal fun AliveGroupSheet(
      * 原来那两条「锁屏和桌面都要选图」「至少给锁屏选一张图」已删 —— 它们说不出到底缺哪张。
      */
     fun finish() {
+        if (generating || importing || maskBusy || runningTask != null) return
         val g = working
         if (g != null) {
             val missing = buildList {
@@ -536,7 +586,7 @@ internal fun AliveGroupSheet(
                     width = slotW,
                     height = slotH,
                     // 自己选的图才给删（删完回到「新建」态）；跟随锁屏时这张是生成物，不给删
-                    onRemove = if (aodPickable && g?.aodSrc != null) {
+                    onRemove = if (idle && aodPickable && g?.aodSrc != null) {
                         ({ removeSlot(AliveStore.Slot.AOD) })
                     } else {
                         null
@@ -548,39 +598,49 @@ internal fun AliveGroupSheet(
                         )
                     },
                 )
-                // 锁屏：导入
+                // 锁屏有图时进入显示区域，空槽用于选图。
                 AliveSlot(
                     title = "锁屏",
+                    openFilled = true,
                     bitmap = lockBmp,
                     enabled = idle,
                     width = slotW,
                     height = slotH,
-                    onRemove = if (lockBmp != null) ({ removeSlot(AliveStore.Slot.LOCK) }) else null,
+                    onRemove = if (idle && lockBmp != null) ({ removeSlot(AliveStore.Slot.LOCK) }) else null,
                     onClick = {
                         haptic()
-                        lockPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                        )
+                        openLockSlot(g)
                     },
                 )
-                // 桌面：导入；开了「一致」就置灰
+                // 桌面始终编辑自己的取景，开「一致」时只共用源图。
                 AliveSlot(
                     title = "桌面",
+                    openFilled = true,
                     bitmap = deskBmp,
-                    enabled = idle && g?.followLock != true,
+                    fadeMs = deskFadeMs,
+                    enabled = idle,
                     width = slotW,
                     height = slotH,
                     // 开「一致」时桌面显示的是锁屏那张，删除钮属于锁屏卡
-                    onRemove = if (deskBmp != null && g?.followLock != true) {
+                    onRemove = if (idle && deskBmp != null && g?.followLock != true) {
                         ({ removeSlot(AliveStore.Slot.DESKTOP) })
                     } else {
                         null
                     },
                     onClick = {
                         haptic()
-                        deskPicker.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                        )
+                        val file = g?.desktopSource
+                        when {
+                            file != null -> cropEditor.launch(
+                                HomeBgCropActivity.aliveIntent(
+                                    ctx, file, AliveStore.Slot.DESKTOP, g.desktopCrop, g.desktopBlur,
+                                ),
+                            )
+                            g?.followLock == true -> openLockSlot(g)
+                            else -> deskPicker.launch(
+                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                            )
+                        }
                     },
                 )
                 }
@@ -942,6 +1002,8 @@ private fun AliveSlot(
     busy: Boolean = false,
     /** 有图时右上角出现删除钮（照光栅 `PickCard` 的 `RemoveBadge`）；null = 这个槽不能删。 */
     onRemove: (() -> Unit)? = null,
+    openFilled: Boolean = false,
+    fadeMs: Int = COVER_FADE_MS,
     onClick: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -972,6 +1034,10 @@ private fun AliveSlot(
                 modifier = Modifier
                     .size(width, height)
                     .squircleClip(slotRadius)
+                    .then(
+                        if (openFilled && bitmap != null) Modifier.clickable(enabled = enabled, onClick = onClick)
+                        else Modifier,
+                    )
                     // 内描边：与光栅 `SlotCard` 同一条（1dp 纯黑 alpha 0.1，画在内容之上）。
                     // `squircleStroke` 必须在 `squircleClip` 之后 —— 它用 `onDrawWithContent`
                     // 先画内容再描边，所以图片铺满时也盖不掉（2026-11-09 用户要求补齐）。
@@ -996,7 +1062,7 @@ private fun AliveSlot(
                 // 那个旧图当帧就没了，只有新图从 0 抬到 1，不是真正的交叉。
                 Crossfade(
                     targetState = bitmap,
-                    animationSpec = androidx.compose.animation.core.tween(COVER_FADE_MS),
+                    animationSpec = androidx.compose.animation.core.tween(fadeMs),
                     label = "aliveSlot",
                 ) { bmp ->
                     if (bmp == null) {

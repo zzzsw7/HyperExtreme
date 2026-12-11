@@ -1,5 +1,6 @@
 package com.frederic22.hyperextreme.data
 
+import android.app.WallpaperManager
 import android.content.Context
 import android.provider.Settings
 import org.json.JSONObject
@@ -38,6 +39,11 @@ import java.security.MessageDigest
  * 前者只更新指纹，不解除保护。
  */
 object WallpaperVersion {
+
+    /** 系统记录的桌面壁纸 ID。读取失败或尚无 ID 时留待下次检测。 */
+    internal fun desktopWallpaperId(context: Context): Int = runCatching {
+        WallpaperManager.getInstance(context).getWallpaperId(WallpaperManager.FLAG_SYSTEM)
+    }.getOrDefault(0).coerceAtLeast(0)
 
     /** 换成一张图时**一定**会变的字段。 */
     private val IDENTITY_KEYS = listOf(

@@ -154,12 +154,6 @@ internal object SpatialForegroundHider {
                     // 记下 panel 实例：封面让位结束时要主动再收口一次（见 [enforce]）。
                     panelRef = WeakReference(chain.getThisObject())
                     // **必须在 proceed 之后**：系统刚把 visibility 算完，我们才盖得住。
-                    // 闸门之前先收口：属性 active=0（关闭替换）时 [handle] 根本不会进，
-                    // 不清的话我们建的 View 会一直留在前景层里（2026-10-29 问题 1）。
-                    if (!enabled()) {
-                        SpatialOverlay.onDisabled()
-                        return result
-                    }
                     runCatching { handle(chain.getThisObject()) }
                         .onFailure { log("撤前景层失败：${it.javaClass.simpleName}: ${it.message}") }
                     return result
@@ -217,7 +211,10 @@ internal object SpatialForegroundHider {
             if (!coexistHookInstalled) {
                 coexistHookInstalled = true
                 Coexist.addListener {
-                    mainHandler.post { lastSelf?.let { runCatching { handle(it) } } }
+                    mainHandler.post {
+                        cacheAt = 0L
+                        lastSelf?.let { runCatching { handle(it) } }
+                    }
                 }
             }
         }
@@ -246,10 +243,7 @@ internal object SpatialForegroundHider {
                 // 否则拿着让路期间的旧值去判断「该接管还是该压掉」。
                 cacheAt = 0L
                 if (!enabled()) {
-                    SpatialOverlay.onDisabled()
-                    RasterOverlay.onDisabled()
-                    VideoSubjectOverlay.onDisabled()
-                    AliveOverlay.onDisabled()
+                    restoreOverlays()
                     return@runCatching
                 }
                 // ⚠️ **先把层抬回 VISIBLE**：让路退出那一刻 `handle()` 已经走过「旧链」把它
@@ -266,6 +260,20 @@ internal object SpatialForegroundHider {
         }
     }
 
+    fun onWallpaperStopped() {
+        mainHandler.post {
+            cacheAt = 0L
+            if (!enabled()) restoreOverlays()
+        }
+    }
+
+    private fun restoreOverlays() {
+        SpatialOverlay.onDisabled()
+        RasterOverlay.onDisabled()
+        VideoSubjectOverlay.onDisabled()
+        AliveOverlay.onDisabled()
+    }
+
     /**
      * 处理前景层：**两种模式**（2026-10-29）。
      *
@@ -278,6 +286,10 @@ internal object SpatialForegroundHider {
      * 亮灭屏 / 退出 / pre-hide 全部走系统原逻辑。
      */
     private fun handle(self: Any) {
+        if (!enabled()) {
+            restoreOverlays()
+            return
+        }
         // **先同步 AOD 模式**（2026-10-30，v1.5.78）：只有「与锁屏一致」模式下系统才会
         // 把壁纸 leash 预放大到 1.05，AGSL 主体要跟着；自定义模式下 leash 是 1.0。
         // 放在 visibility 检查之前 —— 层不可见时也要把模式记下来。
@@ -298,7 +310,7 @@ internal object SpatialForegroundHider {
             RasterOverlay.onDisabled(keepBitmaps = true)
             VideoSubjectOverlay.onDisabled()
             AliveOverlay.onDisabled()
-            AliveOverlay.detachSystemSubject(layer)
+            // HyperMusicCover 管理系统主体的可见性。非全屏 AOD 通常通过该视图的根窗口下发压黑。
             if (layer.visibility != View.VISIBLE) layer.visibility = View.VISIBLE
             if (logged.putIfAbsent("music", true) == null) {
                 log("MC 封面在锁屏上：前景层保持 VISIBLE（不压封面 / 歌词）")

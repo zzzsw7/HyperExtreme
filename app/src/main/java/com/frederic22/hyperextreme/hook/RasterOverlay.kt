@@ -437,6 +437,18 @@ internal object RasterOverlay {
         v.invalidate()
     }
 
+    /**
+     * 压暗渐变期间逐帧重录（2026-12-06）。
+     *
+     * `uDim` 只在 `onDraw` 里从 `RasterRenderer.aodDimValue()` 读 —— 而 `dim` 现在是
+     * 300ms 渐变（以前是硬切，`onEnter/ExitAod` 各 invalidate 一次就够）。不逐帧
+     * invalidate 的话主体层会停在第一个中间值：退出 AOD 时表现为「主体还是暗的」。
+     */
+    fun refreshDim() {
+        if (Looper.myLooper() == Looper.getMainLooper()) view?.invalidate()
+        else mainHandler.post { runCatching { view?.invalidate() } }
+    }
+
     /** 退出 AOD（回锁屏）：alpha 淡回 1。 */
     fun onExitAod() {
         if (Looper.myLooper() == Looper.getMainLooper()) exitAodOnMain()

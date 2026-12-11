@@ -1,13 +1,15 @@
 package com.frederic22.hyperextreme.data
 
+import android.content.res.AssetManager
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
+import android.util.Size
+import com.frederic22.hyperextreme.hook.AliveLiuguang
+import com.frederic22.hyperextreme.hook.AliveMaskFrames
+import com.frederic22.hyperextreme.spatial.SpatialCrop
+import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -49,27 +51,19 @@ internal object AlivePreview {
     /** 球心：屏幕高度 35%（用户 2026-11-08 定，与实渲染的 `AOD_Y = 0.15` 同一个位置）。 */
     private const val CENTER_Y = 0.35f
 
-    // ── 留光（相片）样式：参数来自官方 `PhotoStyle` / 000 帧实测
-    /** 相片边长 / 屏宽（`PhotoStyle(1)` 的 `scale = 0.70486`）。 */
-    private const val LIUGUANG_SCALE = 0.70486f
-    /** 相片中心在屏幕高度的位置。 */
-    private const val LIUGUANG_CY = 0.335f
-    /** 倾角：视觉上**逆时针** 5°（Canvas 正角度是顺时针，所以画的时候取负）。 */
-    private const val LIUGUANG_ANGLE = 5f
-    /** 衬纸相对相纸的姿态（000 帧实测反解）：右移 27.4、下移 2、顺转 7.13°。 */
-    private const val BACKER_DX = 27.4f
-    private const val BACKER_DY = 2f
-    private const val BACKER_ROT = 7.13f
-
-    fun render(src: Bitmap, screenW: Int, screenH: Int, outW: Int = OUT_W): Bitmap? = runCatching {
-        val aspect = screenH.toFloat() / screenW
+    fun render(
+        src: Bitmap,
+        screen: Size,
+        crop: SpatialCrop.Crop,
+        outW: Int = OUT_W,
+    ): Bitmap? = runCatching {
+        val aspect = screen.height.toFloat() / screen.width
         val outH = (outW * aspect).roundToInt()
-        val k = outW.toFloat() / screenW
+        val k = outW.toFloat() / screen.width
 
-        // 1. cover 裁剪到输出尺寸（居中裁，与 GL 的 copy pass 同义）
-        val base = coverCrop(src, outW, outH)
+        val base = AliveCrop.render(src, crop, outW, outH)
         // 2. 模糊（半径按缩放系数走；半径 22 在 1200 宽屏上是 22px，这里按比例缩）
-        val blurred = boxBlur(
+        val blurred = AliveDesktopBlur.boxBlur(
             base,
             (BLUR * k * PREVIEW_BLUR_SCALE / 2f).roundToInt().coerceAtLeast(1),
         )
@@ -168,92 +162,86 @@ internal object AlivePreview {
         result
     }.getOrNull()
 
-    /** 与 shader 同一条 5 阶多项式（对官方 `lens_decorator.png` 的 alpha 拟合）。 */
-    /**
-     * 留光样式的 AOD 预览：**一张相片**（不是球）。
-     *
-     * 几何全部照 000 帧实测（720 坐标系 → 按 `side / 720` 缩放）：
-     * 相纸 340×340 圆角 18、内容 324×300 圆角 10、白边 8/8/32、
-     * 衬纸同形 + 右移 27.4 / 下移 2 / 顺转 7.13°（只露出右上一条斜楔）。
-     *
-     * 合成顺序与 `chromakey_photo_frag` 一致：衬纸(纸背) → 相纸白底 → 相片内容。
-     * 整块再转 −5°、边长 = 屏宽 × 0.70486、中心落在屏高 0.335。
-     *
-     * @param src AOD 的源图（「AOD 与锁屏一致」时是锁屏图）。
-     */
-    fun renderLiuguang(src: Bitmap, screenW: Int, screenH: Int, outW: Int = OUT_W): Bitmap? = runCatching {
-        val aspect = screenH.toFloat() / screenW
-        val outH = (outW * aspect).roundToInt()
-        val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-        val c = Canvas(out)
-        c.drawColor(Color.BLACK)
-
-        val side = outW * LIUGUANG_SCALE
-        val k = side / 720f
-
-        c.save()
-        c.translate(outW / 2f, outH * LIUGUANG_CY)
-        c.rotate(-LIUGUANG_ANGLE)
-        c.translate(-side / 2f, -side / 2f)
-        drawPaperStack(c, src, k)
-        c.restore()
-
-        out
+    /** 留光 000 帧。按 LIUGUANG_FRAG 的画布坐标取景，使用运行时同一份遮罩。 */
+    fun renderLiuguang(
+        assets: AssetManager,
+        src: Bitmap,
+        screen: Size,
+        crop: SpatialCrop.Crop,
+        outW: Int = OUT_W,
+    ): Bitmap? = runCatching {
+        val base = AliveCrop.preview(src, crop, screen, outW)
+        val outH = base.height
+        val source = IntArray(outW * outH)
+        try {
+            base.getPixels(source, 0, outW, 0, 0, outW, outH)
+        } finally {
+            if (base !== src) base.recycle()
+        }
+        val (mask, rearOff) = AliveMaskFrames.steadyPreview(assets)
+        val maskSize = AliveMaskFrames.SIZE
+        val side = outW * AliveLiuguang.SCALE_AOD
+        val centerY = outH * AliveLiuguang.CENTER_Y_AOD
+        val radians = Math.toRadians(-AliveLiuguang.ROT_AOD.toDouble())
+        val cs = cos(radians).toFloat()
+        val sn = sin(radians).toFloat()
+        val aspect = screen.height.toFloat() / screen.width
+        val out = IntArray(source.size) { 0xFF000000.toInt() }
+        for (y in 0 until outH) {
+            val dy = y + 0.5f - centerY
+            if (kotlin.math.abs(dy) > side) continue
+            for (x in 0 until outW) {
+                val dx = x + 0.5f - outW / 2f
+                val u = (cs * dx - sn * dy) / side + 0.5f
+                val v = (sn * dx + cs * dy) / side + 0.5f
+                if (u !in 0f..1f || v !in 0f..1f) continue
+                val m = sampleRgb(mask, maskSize, maskSize, u, v)
+                if (m == 0) continue
+                val face = photoRgb(source, outW, outH, aspect, u, v)
+                val back = photoRgb(source, outW, outH, aspect, u - rearOff[0], v - rearOff[1])
+                val rearAlpha = (m shr 16 and 255) / 255f
+                val faceAlpha = (m shr 8 and 255) / 255f
+                val borderAlpha = (m and 255) / 255f
+                var color = 0xFF000000.toInt()
+                for (shift in 0..16 step 8) {
+                    val rear = (back shr shift and 255) * 0.94f * rearAlpha
+                    val border = rear * (1f - borderAlpha) + 255f * borderAlpha
+                    val channel = border * (1f - faceAlpha) + (face shr shift and 255) * faceAlpha
+                    color = color or (channel.roundToInt() shl shift)
+                }
+                out[y * outW + x] = color
+            }
+        }
+        Bitmap.createBitmap(out, outW, outH, Bitmap.Config.ARGB_8888)
     }.getOrNull()
 
-    /** 在 `side × side` 的坐标系里画「相纸 + 露出的衬纸」。`k` = 720 → side 的缩放。 */
-    private fun drawPaperStack(c: Canvas, src: Bitmap, k: Float) {
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val tmp = ArrayList<Bitmap>(2)
+    private fun photoRgb(src: IntArray, w: Int, h: Int, aspect: Float, u: Float, v: Float): Int =
+        sampleRgb(src, w, h, (0.5f + (u - 0.5f) * aspect).coerceIn(0.002f, 0.998f),
+            v.coerceIn(0.002f, 0.998f))
 
-        // ── 1. 衬纸（先画，后面会被相纸盖住大部分）
-        val bHalf = 170f * k
-        val bCx = 360f * k + BACKER_DX * k
-        val bCy = 360f * k + BACKER_DY * k
-        val bR = 18f * k
-        val bRect = RectF(bCx - bHalf, bCy - bHalf, bCx + bHalf, bCy + bHalf)
-        c.save()
-        c.rotate(BACKER_ROT, bCx, bCy)
-        // 外沿 8px：亮度 147（实测比相纸那圈 245 暗一档，这是"两张纸"的来源）
-        paint.color = Color.rgb(147, 147, 147)
-        c.drawRoundRect(bRect, bR, bR, paint)
-        // 内缩 8px = 纸背（同一张照片，稍压暗）
-        val bIn = RectF(bRect)
-        bIn.inset(8f * k, 8f * k)
-        val bPath = Path().apply { addRoundRect(bIn, 10f * k, 10f * k, Path.Direction.CW) }
-        c.save()
-        c.clipPath(bPath)
-        val back = coverCrop(src, bIn.width().roundToInt().coerceAtLeast(1),
-            bIn.height().roundToInt().coerceAtLeast(1))
-        tmp.add(back)
-        c.drawBitmap(back, null, bIn, paint)
-        paint.color = Color.argb(70, 0, 0, 0)
-        c.drawRect(bIn, paint)
-        c.restore()
-        c.restore()
-
-        // ── 2. 相纸白底（190~530 = 340×340，圆角 18）
-        val fRect = RectF(190f * k, 190f * k, 530f * k, 530f * k)
-        paint.color = Color.WHITE
-        c.drawRoundRect(fRect, 18f * k, 18f * k, paint)
-
-        // ── 3. 相片内容（198~522 × 198~498 = 324×300，圆角 10）
-        val cRect = RectF(198f * k, 198f * k, 522f * k, 498f * k)
-        val cPath = Path().apply { addRoundRect(cRect, 10f * k, 10f * k, Path.Direction.CW) }
-        c.save()
-        c.clipPath(cPath)
-        val content = coverCrop(
-            src,
-            cRect.width().roundToInt().coerceAtLeast(1),
-            cRect.height().roundToInt().coerceAtLeast(1),
-        )
-        tmp.add(content)
-        c.drawBitmap(content, null, cRect, paint)
-        c.restore()
-
-        tmp.forEach { if (it !== src) it.recycle() }
+    private fun sampleRgb(src: IntArray, w: Int, h: Int, u: Float, v: Float): Int {
+        val fx = (u * w - 0.5f).coerceIn(0f, w - 1f)
+        val fy = (v * h - 0.5f).coerceIn(0f, h - 1f)
+        val x0 = fx.toInt()
+        val y0 = fy.toInt()
+        val x1 = (x0 + 1).coerceAtMost(w - 1)
+        val y1 = (y0 + 1).coerceAtMost(h - 1)
+        val tx = fx - x0
+        val ty = fy - y0
+        val c00 = src[y0 * w + x0]
+        val c10 = src[y0 * w + x1]
+        val c01 = src[y1 * w + x0]
+        val c11 = src[y1 * w + x1]
+        var color = 0
+        for (shift in 0..16 step 8) {
+            val top = (c00 shr shift and 255) * (1f - tx) + (c10 shr shift and 255) * tx
+            val bottom = (c01 shr shift and 255) * (1f - tx) + (c11 shr shift and 255) * tx
+            color = color or ((top * (1f - ty) + bottom * ty).roundToInt() shl shift)
+        }
+        return color
     }
 
+    /** 与 shader 同一条 5 阶多项式（对官方 lens_decorator.png 的 alpha 拟合）。 */
     private fun decorAlpha(u: Float, v: Float): Float {
         val u2 = u * u; val u3 = u2 * u; val u4 = u3 * u; val u5 = u4 * u
         val v2 = v * v; val v3 = v2 * v; val v4 = v3 * v; val v5 = v4 * v
@@ -270,79 +258,4 @@ internal object AlivePreview {
         return s.coerceIn(0f, 0.8f)
     }
 
-    /** 居中 cover 裁剪到目标尺寸。 */
-    private fun coverCrop(src: Bitmap, w: Int, h: Int): Bitmap {
-        val sw = src.width
-        val sh = src.height
-        val target = w.toFloat() / h
-        val source = sw.toFloat() / sh
-        val (cw, ch) = if (source > target) {
-            (sh * target).roundToInt().coerceAtMost(sw) to sh
-        } else {
-            sw to (sw / target).roundToInt().coerceAtMost(sh)
-        }
-        val x = (sw - cw) / 2
-        val y = (sh - ch) / 2
-        return Bitmap.createBitmap(src, x, y, cw, ch).let {
-            if (it.width != w || it.height != h) Bitmap.createScaledBitmap(it, w, h, true) else it
-        }
-    }
-
-    /** 可分离 box blur（三次近似高斯），原地返回新 Bitmap。 */
-    private fun boxBlur(src: Bitmap, radius: Int): Bitmap {
-        val w = src.width
-        val h = src.height
-        if (radius < 1) return src
-        var px = IntArray(w * h)
-        src.getPixels(px, 0, w, 0, 0, w, h)
-        repeat(3) {
-            px = blurH(px, w, h, radius)
-            px = blurV(px, w, h, radius)
-        }
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        out.setPixels(px, 0, w, 0, 0, w, h)
-        return out
-    }
-
-    private fun blurH(src: IntArray, w: Int, h: Int, r: Int): IntArray {
-        val out = IntArray(w * h)
-        val div = 2 * r + 1
-        for (y in 0 until h) {
-            var sr = 0; var sg = 0; var sb = 0
-            for (i in -r..r) {
-                val c = src[y * w + i.coerceIn(0, w - 1)]
-                sr += c shr 16 and 0xFF; sg += c shr 8 and 0xFF; sb += c and 0xFF
-            }
-            for (x in 0 until w) {
-                out[y * w + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
-                val add = src[y * w + (x + r + 1).coerceIn(0, w - 1)]
-                val sub = src[y * w + (x - r).coerceIn(0, w - 1)]
-                sr += (add shr 16 and 0xFF) - (sub shr 16 and 0xFF)
-                sg += (add shr 8 and 0xFF) - (sub shr 8 and 0xFF)
-                sb += (add and 0xFF) - (sub and 0xFF)
-            }
-        }
-        return out
-    }
-
-    private fun blurV(src: IntArray, w: Int, h: Int, r: Int): IntArray {
-        val out = IntArray(w * h)
-        val div = 2 * r + 1
-        for (x in 0 until w) {
-            var sr = 0; var sg = 0; var sb = 0
-            for (i in -r..r) {
-                val c = src[i.coerceIn(0, h - 1) * w + x]
-                sr += c shr 16 and 0xFF; sg += c shr 8 and 0xFF; sb += c and 0xFF
-            }
-            for (y in 0 until h) {
-                out[y * w + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
-                val add = src[(y + r + 1).coerceIn(0, h - 1) * w + x]
-                val sub = src[(y - r).coerceIn(0, h - 1) * w + x]
-                sr += (add shr 16 and 0xFF) - (sub shr 16 and 0xFF)
-                sg += (add shr 8 and 0xFF) - (sub shr 8 and 0xFF)
-                sb += (add and 0xFF) - (sub and 0xFF)
-            }
-        }
-        return out
-    }
 }

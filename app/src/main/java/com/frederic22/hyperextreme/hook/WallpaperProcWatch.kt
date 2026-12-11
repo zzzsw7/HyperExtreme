@@ -1,10 +1,14 @@
 package com.frederic22.hyperextreme.hook
 
+import android.content.Context
+import android.os.Bundle
 import android.os.SystemClock
 import com.frederic22.hyperextreme.data.AliveFlag
+import com.frederic22.hyperextreme.data.HookWallpaperControl.Chain
 import com.frederic22.hyperextreme.data.MaskProvider
 import com.frederic22.hyperextreme.data.RasterFlag
 import com.frederic22.hyperextreme.data.SpatialFlag
+import com.frederic22.hyperextreme.data.WallpaperVersion
 
 /**
  * 壁纸进程（`com.miui.miwallpaper`）**重启**的发现者（2026-11-15，跑在 SystemUI 进程）。
@@ -53,6 +57,7 @@ internal object WallpaperProcWatch {
 
     private const val TAG = "WALLPAPER_PROC"
     private const val TICK_MS = 500L
+    private const val DESKTOP_CHECK_INTERVAL_MS = 2_000L
     private const val WARN_INTERVAL_MS = 60_000L
 
     @Volatile private var started = false
@@ -64,9 +69,13 @@ internal object WallpaperProcWatch {
         started = true
         Thread {
             // 上一次看到的 pid（0 = 还没有基线）
+            var generations: LongArray? = null
             var baseline = 0
             var warnedAt = 0L
-            HookRuntime.log("$TAG 监视已启动（pid 变化 → 自动关闭当前在用的那条链）")
+            var desktopCheckedAt = 0L
+            var reportedDesktopId = 0
+            var reportedGenerations: LongArray? = null
+            HookRuntime.log("$TAG 监视已启动（壁纸进程重启 / 桌面壁纸变更）")
             while (true) {
                 try {
                     Thread.sleep(TICK_MS)
@@ -75,12 +84,36 @@ internal object WallpaperProcWatch {
                     // 空闲期不做判断，只把基线拉到最新 —— 否则"开机/换壁纸/手动重启"都会误报
                     if (active.isEmpty()) {
                         baseline = pid
+                        desktopCheckedAt = 0L
+                        reportedGenerations = null
                         continue
+                    }
+                    val ctx = HookRuntime.appContext()
+                    val currentGenerations = ctx?.let { HookRuntime.config(it) }?.hookWallpaperGenerations
+                    val previousGenerations = generations
+                    generations = currentGenerations
+                    val now = SystemClock.elapsedRealtime()
+                    if (ctx != null && currentGenerations != null &&
+                        now - desktopCheckedAt >= DESKTOP_CHECK_INTERVAL_MS
+                    ) {
+                        desktopCheckedAt = now
+                        val desktopId = WallpaperVersion.desktopWallpaperId(ctx)
+                        val activeGenerations = LongArray(Chain.entries.size) { -1L }
+                        for (chain in active) {
+                            activeGenerations[chain.ordinal] = currentGenerations.getOrElse(chain.ordinal) { -1L }
+                        }
+                        if (desktopId > 0 && (desktopId != reportedDesktopId ||
+                                !activeGenerations.contentEquals(reportedGenerations)) &&
+                            reportDesktopId(ctx, desktopId, activeGenerations)
+                        ) {
+                            HookRuntime.log("$TAG 桌面壁纸 ID=$desktopId（生效中=${active.joinToString { it.label }}）")
+                            reportedDesktopId = desktopId
+                            reportedGenerations = activeGenerations
+                        }
                     }
                     if (pid == 0) {
                         // 模块没被注入 miwallpaper（没勾作用域 / LSPosed 停用）⇒ 这条信号不可用。
                         // 只打诊断日志，不猜、不误关。
-                        val now = SystemClock.elapsedRealtime()
                         if (now - warnedAt > WARN_INTERVAL_MS) {
                             warnedAt = now
                             HookRuntime.log(
@@ -105,7 +138,7 @@ internal object WallpaperProcWatch {
                             "$TAG 壁纸进程已重启：pid $old → $pid" +
                                 "（生效中=${active.joinToString()}）→ 通知自动关闭",
                         )
-                        notifyRestart(pid)
+                        previousGenerations?.let { notifyRestart(pid, it) }
                     }
                 } catch (t: Throwable) {
                     HookRuntime.log("$TAG 异常：${t.javaClass.simpleName}: ${t.message}")
@@ -115,14 +148,22 @@ internal object WallpaperProcWatch {
         }.apply { isDaemon = true }.start()
     }
 
-    /** 生效中的链（中文名，只用于日志）。三条互斥，正常最多一条。 */
-    private fun activeChains(): List<String> = buildList {
-        if (HookRuntime.systemProperty(SpatialFlag.PROP_ACTIVE).trim() == "1") add("空间")
-        if (HookRuntime.systemProperty(RasterFlag.PROP_ACTIVE).trim() == "1") add("光栅")
-        if (HookRuntime.systemProperty(AliveFlag.PROP_ACTIVE).trim() == "1") add("Alive")
+    private fun activeChains(): List<Chain> = buildList {
+        if (HookRuntime.systemProperty(SpatialFlag.PROP_ACTIVE).trim() == "1") add(Chain.SPATIAL)
+        if (HookRuntime.systemProperty(RasterFlag.PROP_ACTIVE).trim() == "1") add(Chain.RASTER)
+        if (HookRuntime.systemProperty(AliveFlag.PROP_ACTIVE).trim() == "1") add(Chain.ALIVE)
     }
 
-    private fun notifyRestart(pid: Int) {
+    private fun reportDesktopId(ctx: Context, id: Int, generations: LongArray): Boolean = runCatching {
+        ctx.contentResolver.call(
+            MaskProvider.configUri(),
+            MaskProvider.METHOD_DESKTOP_WALLPAPER_CHECK,
+            id.toString(),
+            Bundle().apply { putLongArray(MaskProvider.KEY_HOOK_WALLPAPER_GENERATIONS, generations) },
+        ) != null
+    }.onFailure { HookRuntime.log("$TAG 桌面壁纸 ID 上报失败：$it") }.getOrDefault(false)
+
+    private fun notifyRestart(pid: Int, generations: LongArray) {
         val ctx = HookRuntime.appContext()
         if (ctx == null) {
             HookRuntime.log("$TAG 拿不到宿主 Context，本次通知跳过")
@@ -133,7 +174,7 @@ internal object WallpaperProcWatch {
                 MaskProvider.configUri(),
                 MaskProvider.METHOD_WALLPAPER_RESTART,
                 pid.toString(),
-                null,
+                Bundle().apply { putLongArray(MaskProvider.KEY_HOOK_WALLPAPER_GENERATIONS, generations) },
             )
         }.onFailure {
             HookRuntime.log("$TAG 通知 App 失败：${it.javaClass.simpleName}: ${it.message}")

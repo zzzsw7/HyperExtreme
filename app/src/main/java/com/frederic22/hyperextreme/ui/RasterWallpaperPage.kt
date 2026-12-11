@@ -227,10 +227,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         // 否则 SystemUI 里那条链会抱着一个读不到图的 key 一直画黑屏。
         var active = prefs.rasterActiveId
         if (active.isNotEmpty() && list.none { it.id == active }) {
-            prefs.setRasterActiveId(null)
-            // 幽灵状态：基准也一起清，否则 hook 侧还会拿旧判据做换壁纸检测。
-            prefs.setRasterWallpaperFp("")
-            RasterFlag.push(false, null, prefs.rasterScope)
+            RasterControl.disable(ctx, null)
             active = ""
             activeId = ""
         }
@@ -259,7 +256,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
     // 「正在使用」指向的组已经不存在（比如在浮页里被删空）⇒ 清掉指针，别显示幽灵状态。
     LaunchedEffect(loaded, groups, activeId) {
         if (loaded && activeId.isNotEmpty() && groups.none { it.id == activeId }) {
-            prefs.setRasterActiveId(null)
+            RasterControl.disable(ctx, null)
             activeId = ""
         }
     }
@@ -532,10 +529,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         mountMode = next
         prefs.setRasterMountMode(next)
         if (next == RASTER_MOUNT_SERVICE && activeId.isNotEmpty()) {
-            RasterFlag.push(false, null, prefs.rasterScope)
-            prefs.setRasterActiveId(null)
-            // 基准跟着模式切换一起清：hook 链已经关了，基准留着只会让下次误判。
-            prefs.setRasterWallpaperFp("")
+            RasterControl.disable(ctx, null)
             activeId = ""
         }
     }
@@ -591,7 +585,7 @@ internal fun RasterWallpaperDetail(state: MaskUiState) {
         focused = 0
         groups = emptyList()
         prefs.setRasterGroupOrder(emptyList())
-        prefs.setRasterActiveId(null)
+        RasterControl.disable(ctx, null)
         scope.launch {
             val n = withContext(Dispatchers.IO) { RasterStore.deleteAll(ctx) }
             reload++

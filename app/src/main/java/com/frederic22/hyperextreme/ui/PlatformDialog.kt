@@ -31,11 +31,11 @@ internal const val DeveloperGithubUrl = "https://github.com/22Frederic/HyperExtr
 internal const val DeveloperBilibiliUrl = "https://space.bilibili.com/204757951"
 
 /**
- * 三个平台，**顺序即弹窗里的显示顺序**（用户 2026-10-31 指定：Github → 哔哩哔哩 → 酷安）。
- * 文案按用户给的原话，`Github` 的拼写照抄，不要"纠正"成 GitHub。
+ * 三个平台，**顺序即弹窗里的显示顺序**（用户 2026-10-31 指定：GitHub → 哔哩哔哩 → 酷安）。
+ * 文案 2026-12-04 按用户要求统一成 `GitHub`（原注释写「照抄 Github、不要纠正」，已作废）。
  */
 private val PlatformEntries = listOf(
-    "打开Github" to DeveloperGithubUrl,
+    "打开GitHub" to DeveloperGithubUrl,
     "打开哔哩哔哩" to DeveloperBilibiliUrl,
     "打开酷安" to DeveloperCoolapkUrl,
 )

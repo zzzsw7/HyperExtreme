@@ -1,6 +1,7 @@
 package com.frederic22.hyperextreme.hook
 
 import com.frederic22.hyperextreme.data.AliveFlag
+import com.frederic22.hyperextreme.data.HookWallpaperControl
 import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.RasterFlag
@@ -39,6 +40,9 @@ internal object RendererPollers {
     private var spCtxWarn = 0
     private var spTick = 0
 
+    /** 上一轮的「关闭指令」值（上游 1109004：`*_stop` 属性一变就强制停一次）。 */
+    private var spLastStop = ""
+
     // ───────────────────────── raster ─────────────────────────
 
     private var raLastKey: String? = null
@@ -52,6 +56,7 @@ internal object RendererPollers {
     private var raLastStyle = 0
     private var raLastSettle = true
     private var raParamsInit = false
+    private var raLastStop = ""
 
     // ───────────────────────── alive ─────────────────────────
 
@@ -71,6 +76,7 @@ internal object RendererPollers {
     private var alAodOn = true
     private var alAodOff = false
     private var alTick = 0
+    private var alLastStop = ""
 
     fun start() {
         if (started) return
@@ -96,6 +102,19 @@ internal object RendererPollers {
 
     /** 空间壁纸开关 + 封面让位。返回 true 表示本轮已处理完（对应原来的 `continue`）。 */
     private fun tickSpatial() {
+        // 上游 1109004：`debug.hyperextreme.spatial_stop` 一变就是一次「强制关闭」——
+        // 关掉模块壁纸时**不再重启 miwallpaper**，改成让 SystemUI 自己停渲染器、摘层。
+        val spStop = HookRuntime.systemProperty(HookWallpaperControl.Chain.SPATIAL.stopProperty)
+        if (spStop != spLastStop) {
+            spLastStop = spStop
+            if (spLastKey != null) {
+                HookRuntime.log("SPATIAL 收到关闭指令 → 停止渲染器")
+                SpatialRenderer.stop()
+                spLastKey = null
+                spLastScope = Int.MIN_VALUE
+            }
+            runCatching { SpatialForegroundHider.onWallpaperStopped() }
+        }
         spTick++
         // 调参（位移幅度 / 边缘融合 / iOS 开关）变了 ⇒ 强制重绘一帧。
         // 渲染器只在姿态变化时重绘，手机静止时拖滑块本来是看不到变化的（2026-11-14）。
@@ -158,6 +177,17 @@ internal object RendererPollers {
 
     /** 光栅壁纸开关。 */
     private fun tickRaster() {
+        // 上游 1109004：光栅同样走 `*_stop` 强制关闭（不重启 miwallpaper）。
+        val raStop = HookRuntime.systemProperty(HookWallpaperControl.Chain.RASTER.stopProperty)
+        if (raStop != raLastStop) {
+            raLastStop = raStop
+            if (raLastKey != null) {
+                HookRuntime.log("RASTER 收到关闭指令 → 停止渲染器")
+                RasterRenderer.stop()
+                raLastKey = null
+                raLastScope = Int.MIN_VALUE
+            }
+        }
         raTick++
         val active = HookRuntime.systemProperty(RasterFlag.PROP_ACTIVE).trim() == "1"
         val key = HookRuntime.systemProperty(RasterFlag.PROP_KEY).trim()
@@ -219,6 +249,16 @@ internal object RendererPollers {
 
     /** Alive 壁纸开关（含息屏显示总开关联动）。 */
     private fun tickAlive() {
+        // 上游 1109004：Alive 同样走 `*_stop`。
+        val alStop = HookRuntime.systemProperty(HookWallpaperControl.Chain.ALIVE.stopProperty)
+        if (alStop != alLastStop) {
+            alLastStop = alStop
+            if (alLastKey != null) {
+                HookRuntime.log("ALIVE 收到关闭指令 → 停止渲染器")
+                AliveRenderer.stop()
+                alLastKey = null
+            }
+        }
         alTick++
         if (alTick % 8 == 1) {
             val c = HookRuntime.appContext()

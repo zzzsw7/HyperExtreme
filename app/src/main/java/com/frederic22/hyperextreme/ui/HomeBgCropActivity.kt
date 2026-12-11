@@ -7,7 +7,10 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -28,18 +32,28 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import com.frederic22.hyperextreme.R
 import com.frederic22.hyperextreme.applyAppSystemBars
+import com.frederic22.hyperextreme.data.AliveCrop
+import com.frederic22.hyperextreme.data.AliveDesktopBlur
+import com.frederic22.hyperextreme.data.AliveStore
 import com.frederic22.hyperextreme.data.HomeBg
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.requestHighRefreshRate
@@ -52,9 +66,11 @@ import top.yukonga.miuix.kmp.blur.layerBackdrop
 import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.material.isRuntimeShaderSupported
 import top.yukonga.miuix.kmp.theme.LocalDismissState
+import java.io.File
 import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.Button
@@ -64,7 +80,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 /**
- * 「自定义背景 · 显示区域调整」—— 独立 Activity（2026-11-27）。
+ * 主页自定义背景与 Alive 共用的平面「显示区域」—— 独立 Activity（2026-11-27）。
  *
  * ## 与 `SpatialCropActivity` 的关系
  *
@@ -87,27 +103,73 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 internal class HomeBgCropActivity : ComponentActivity() {
 
     companion object {
+        private const val EXTRA_ALIVE_SOURCE = "alive_source"
+        private const val EXTRA_ALIVE_SLOT = "alive_slot"
+        private const val EXTRA_ALIVE_CROP = "alive_crop"
+        private const val EXTRA_DESKTOP_BLUR = "desktop_blur"
+
         fun intent(ctx: Context): Intent = Intent(ctx, HomeBgCropActivity::class.java)
+
+        fun aliveIntent(
+            ctx: Context,
+            file: File,
+            slot: AliveStore.Slot,
+            crop: SpatialCrop.Crop,
+            desktopBlur: Boolean = false,
+        ): Intent =
+            intent(ctx)
+                .putExtra(EXTRA_ALIVE_SOURCE, file.absolutePath)
+                .putExtra(EXTRA_ALIVE_SLOT, slot.name)
+                .putExtra(EXTRA_ALIVE_CROP, AliveCrop.encode(crop))
+                .putExtra(EXTRA_DESKTOP_BLUR, desktopBlur)
+
+        data class AliveSelection(
+            val file: File,
+            val slot: AliveStore.Slot,
+            val crop: SpatialCrop.Crop,
+            val desktopBlur: Boolean,
+        )
+
+        fun aliveSelection(data: Intent?): AliveSelection? {
+            val source = data?.getStringExtra(EXTRA_ALIVE_SOURCE) ?: return null
+            val slot = when (data.getStringExtra(EXTRA_ALIVE_SLOT)) {
+                AliveStore.Slot.LOCK.name -> AliveStore.Slot.LOCK
+                AliveStore.Slot.DESKTOP.name -> AliveStore.Slot.DESKTOP
+                else -> return null
+            }
+            val crop = data.getFloatArrayExtra(EXTRA_ALIVE_CROP) ?: return null
+            return AliveSelection(
+                File(source), slot, AliveCrop.decode(crop),
+                slot == AliveStore.Slot.DESKTOP && data.getBooleanExtra(EXTRA_DESKTOP_BLUR, false),
+            )
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         applyAppSystemBars(resolveAppDark(this, MaskPrefs(this).themeMode))
         super.onCreate(savedInstanceState)
         requestHighRefreshRate()
+        val alive = aliveSelection(intent)
         setContent {
             val prefs = remember { MaskPrefs(this) }
             val themeMode = remember { ThemeMode.of(prefs.themeMode) }
             val controller = rememberThemeController(themeMode, remember { prefs.monetColor })
             MiuixTheme(controller = controller, textStyles = HyperTextStyles) {
-                HomeBgCropScreen(onClose = { finish() })
+                HomeBgCropScreen(
+                    alive = alive,
+                    onClose = {
+                        if (alive == null) setResult(RESULT_OK)
+                        finish()
+                    },
+                    onAliveConfirm = { crop, blur ->
+                        if (alive != null) {
+                            setResult(RESULT_OK, aliveIntent(this, alive.file, alive.slot, crop, blur))
+                            finish()
+                        }
+                    },
+                )
             }
         }
-    }
-
-    /** 无论 ✓ 还是返回键退出都回报 OK —— 落盘只在 ✓ 里发生，这里不会造成误保存。 */
-    override fun finish() {
-        runCatching { setResult(RESULT_OK) }
-        super.finish()
     }
 
     override fun onDestroy() {
@@ -124,20 +186,31 @@ internal class HomeBgCropActivity : ComponentActivity() {
 private val RESET_BUTTON_WIDTH = 150.dp
 
 @Composable
-private fun HomeBgCropScreen(onClose: () -> Unit) {
+private fun HomeBgCropScreen(
+    alive: HomeBgCropActivity.Companion.AliveSelection?,
+    onClose: () -> Unit,
+    onAliveConfirm: (SpatialCrop.Crop, Boolean) -> Unit,
+) {
     val ctx = LocalContext.current
     val haptic = rememberClickHaptic()
     val scope = rememberCoroutineScope()
 
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var crop by remember { mutableStateOf(SpatialCrop.DEFAULT) }
+    var crop by remember { mutableStateOf(alive?.crop ?: SpatialCrop.DEFAULT) }
     // 进入时的那一份 —— 只用来判断「动过没有」（小米 `BaseTemplateView.onCancel` 的 `isEdited()`）。
-    var cropAtEntry by remember { mutableStateOf(SpatialCrop.DEFAULT) }
+    var cropAtEntry by remember { mutableStateOf(alive?.crop ?: SpatialCrop.DEFAULT) }
     var showDiscard by remember { mutableStateOf(false) }
-    val edited = crop != cropAtEntry
+    val desktop = alive?.slot == AliveStore.Slot.DESKTOP
+    val blurAtEntry = alive?.desktopBlur == true
+    var blurEnabled by remember { mutableStateOf(blurAtEntry) }
+    val edited = crop != cropAtEntry || blurEnabled != blurAtEntry
+    val aliveScreen = remember(ctx, alive) { alive?.let { AliveCrop.screenSize(ctx) } }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
+            if (alive != null) {
+                return@withContext AliveStore.decode(alive.file, 2000) to alive.crop
+            }
             val f = HomeBg.customFile(ctx)
             val bmp = if (f.isFile) SpatialDepth.decodePreview(f, 2000) else null
             bmp to SpatialCrop.read(ctx, HomeBg.CROP_KEY)
@@ -145,10 +218,49 @@ private fun HomeBgCropScreen(onClose: () -> Unit) {
         bitmap = loaded.first
         crop = loaded.second
         cropAtEntry = loaded.second
-        android.util.Log.i(
+        if (alive == null) android.util.Log.i(
             "HyperExtreme",
             "HOMEBG CROP 加载 bitmap=${loaded.first?.width}x${loaded.first?.height} crop=$loaded.second",
         )
+    }
+
+    var blurredFrame by remember(bitmap) { mutableStateOf<Pair<SpatialCrop.Crop, Bitmap>?>(null) }
+    val blurRadius = remember(ctx, desktop) { if (desktop) AliveDesktopBlur.maxRadiusPx(ctx) else 0 }
+    LaunchedEffect(bitmap, aliveScreen, blurEnabled) {
+        val src = bitmap ?: return@LaunchedEffect
+        val screen = aliveScreen ?: return@LaunchedEffect
+        if (!desktop) return@LaunchedEffect
+
+        suspend fun bake(region: SpatialCrop.Crop) {
+            if (blurredFrame?.first == region) return
+            val preview = withContext(Dispatchers.Default) {
+                AliveDesktopBlur.render(src, region, screen, minOf(256, screen.width), blurRadius)
+            }
+            blurredFrame = region to preview
+        }
+
+        if (blurEnabled) {
+            // 处理到的帧可以跟上手势，积压时只保留最新的取景请求。
+            snapshotFlow { crop }.conflate().collect { bake(it) }
+        } else if (blurredFrame == null) {
+            bake(crop)
+        }
+    }
+    var showBlur by remember { mutableStateOf(blurAtEntry) }
+    val blurReady = blurredFrame?.first == crop
+    LaunchedEffect(blurEnabled, blurReady) {
+        if (!blurEnabled) showBlur = false
+        else if (blurReady) showBlur = true
+    }
+    val blurAlpha by animateFloatAsState(
+        targetValue = if (showBlur) 1f else 0f,
+        animationSpec = tween(durationMillis = AliveDesktopBlur.FADE_MS),
+        label = "aliveDesktopBlur",
+    )
+    val cardBackdrop = if (desktop && isRuntimeShaderSupported()) {
+        rememberLayerBackdrop { drawContent() }
+    } else {
+        null
     }
 
     // 玻璃弹窗的采样层：整页（**含顶栏**）。圆钮现在走 `fill` 不用 backdrop ⇒
@@ -187,8 +299,11 @@ private fun HomeBgCropScreen(onClose: () -> Unit) {
     PreviewCardScaffold(
         title = "显示区域",
         onBack = handleBack,
+        screen = aliveScreen,
         onConfirm = {
-            scope.launch {
+            if (alive != null) {
+                if (bitmap != null) onAliveConfirm(crop, blurEnabled)
+            } else scope.launch {
                 val ok = withContext(Dispatchers.IO) {
                     SpatialCrop.write(ctx, HomeBg.CROP_KEY, crop)
                 }
@@ -205,6 +320,7 @@ private fun HomeBgCropScreen(onClose: () -> Unit) {
                 onClick = {
                     haptic()
                     crop = SpatialCrop.DEFAULT
+                    blurEnabled = false
                 },
                 modifier = Modifier.width(RESET_BUTTON_WIDTH),
                 colors = ButtonDefaults.buttonColorsPrimary(),
@@ -226,23 +342,34 @@ private fun HomeBgCropScreen(onClose: () -> Unit) {
                 // 先按原尺寸画、居中、**把超出卡片的部分裁掉**，再交给 graphicsLayer 缩放 ⇒
                 // 大图会变成「屏幕比例的一小块再缩小」，四周露卡片底色（图一）。
                 // `drawImage` 的 dst 矩形不受布局尺寸限制，画的是完整原图。
-                Canvas(modifier = Modifier.fillMaxSize()) {
+                val blurred = blurredFrame?.second
+                val blurredImage = remember(blurred) { blurred?.asImageBitmap() }
+                Canvas(
+                    modifier = Modifier.fillMaxSize()
+                        .then(if (cardBackdrop != null) Modifier.layerBackdrop(cardBackdrop) else Modifier),
+                ) {
                     val pw = img.width.toFloat()
                     val ph = img.height.toFloat()
                     // zoom 下限 = 1 ⇒ s ≥ base ⇒ **图永远铺满预览框**（用户 2026-11-27 的硬约束）
-                    val s = max(size.width / pw, size.height / ph) * crop.zoom
-                    val dstW = pw * s
-                    val dstH = ph * s
-                    drawImage(
+                    val dst = AliveCrop.placement(crop, pw, ph, size.width, size.height)
+                    if (blurAlpha < 1f) drawImage(
                         image = img,
                         // uv 点 c 落在画布中心
                         dstOffset = IntOffset(
-                            (size.width / 2f - crop.cx * dstW).roundToInt(),
-                            (size.height / 2f - crop.cy * dstH).roundToInt(),
+                            dst.left.roundToInt(),
+                            dst.top.roundToInt(),
                         ),
-                        dstSize = IntSize(dstW.roundToInt(), dstH.roundToInt()),
+                        dstSize = IntSize(dst.width().roundToInt(), dst.height().roundToInt()),
                         filterQuality = FilterQuality.High,
                     )
+                    if (blurredImage != null && blurAlpha > 0f) {
+                        drawImage(
+                            image = blurredImage,
+                            dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                            alpha = blurAlpha,
+                            filterQuality = FilterQuality.High,
+                        )
+                    }
                 }
             }
             Box(
@@ -278,15 +405,31 @@ private fun HomeBgCropScreen(onClose: () -> Unit) {
                                     zoom = nz,
                                 )
                             }
-                            val s = base * c.zoom
-                            crop = SpatialCrop.clampHalf(
-                                c,
-                                halfX = w / (2f * pw * s),
-                                halfY = h / (2f * ph * s),
-                            )
+                            crop = AliveCrop.clamp(c, pw, ph, w, h)
                         }
                     },
             )
+            if (desktop && bmp != null) {
+                Box(
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                        .padding(bottom = 24.dp)
+                        .semantics { selected = blurEnabled },
+                ) {
+                    GlassIconButtonWithFeedback(
+                        onClick = { blurEnabled = !blurEnabled },
+                        backdrop = cardBackdrop,
+                        fill = Color.Black.copy(alpha = 0.35f),
+                        forceDark = true,
+                    ) {
+                        Image(
+                            painter = painterResource(R.drawable.ic_alive_desktop_blur),
+                            contentDescription = "模糊",
+                            colorFilter = ColorFilter.tint(Color.White.copy(alpha = if (blurEnabled) 1f else 0.65f)),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                }
+            }
         }
     }
     }

@@ -1228,8 +1228,8 @@ internal object RasterStore {
      * @param src 归一化源矩形（0..1）。非空时**按它裁一刀**再返回（空间壁纸的「显示区域」，
      *   2026-11-05）；null = 整幅。裁失败就退回整幅，绝不返回 null（否则卡片空白）。
      */
-    fun decodeCard(file: File, src: RectF? = null): Bitmap? {
-        val full = decodeSampled(file, CARD_SHORT_SIDE) ?: return null
+    fun decodeCard(file: File, src: RectF? = null, shortSide: Int = CARD_SHORT_SIDE): Bitmap? {
+        val full = decodeSampled(file, shortSide) ?: return null
         if (src == null) return full
         return runCatching {
             val w = full.width

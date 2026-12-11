@@ -2,6 +2,7 @@ package com.frederic22.hyperextreme.ui
 
 import android.graphics.RectF
 import android.util.Size
+import com.frederic22.hyperextreme.spatial.SpatialCrop
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
@@ -88,6 +89,7 @@ internal data class CoverItem(
      * * Alive：`启航` / `留光`（判据 `AliveItem.style`）。
      */
     val badge: String? = null,
+    val aliveCrop: SpatialCrop.Crop? = null,
 )
 
 // ------------------------------------------------------------------ 尺寸 / 节奏
@@ -502,7 +504,8 @@ private fun CoverCard(
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val cover = rememberCover(item.cover, item.src)
+    val output = with(LocalDensity.current) { Size(cardW.roundToPx(), cardH.roundToPx()) }
+    val cover = rememberCover(item.cover, output, item.src, item.aliveCrop)
     // 状态胶囊的玻璃（2026-11-13）：**每张卡自己一个 backdrop**，磨的是自己的封面 ——
     // 这样胶囊随卡片移动。页面级共用一个 backdrop 的话，卡内胶囊会被画进 backdrop（自模糊）。
     val canBlur = remember { isRuntimeShaderSupported() }

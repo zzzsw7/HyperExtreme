@@ -260,6 +260,7 @@ internal object SpatialRenderer {
     )
 
     /** 当前挂载的目标（1 个 = 锁屏/桌面档；2 个 = 全局档）。 */
+    private val wallpaperLayers = WallpaperLayerCleanup("SPATIAL")
     private val mounts = ArrayList<Mount>(3)
 
     /**
@@ -419,7 +420,7 @@ internal object SpatialRenderer {
     /** 一帧最多画这么多次/秒（传感器 60Hz 也够用）。 */
     private var lastDrawAt = 0L
 
-    fun isRunning(): Boolean = runningKey != null
+    fun isRunning(): Boolean = runningKey != null && wallpaperLayers.acceptingLayers
 
     /** 给 [SpatialOverlay] 用：当前图层键（null = 没在跑）。 */
     internal fun currentKey(): String? = runningKey
@@ -635,6 +636,10 @@ internal object SpatialRenderer {
      * （2026-11-07 真机日志：掐在 0.36 / 0.21，此后 1.7s 一直是该值，直到解锁才恢复）。
      */
     @Volatile private var dimTarget = 1f
+
+    /** 闸门恢复的重试：亮屏瞬间 `screenOn()` 可能还是 false，最多重试 10 次 × 300ms。 */
+    private const val RESUME_RETRY_MS = 300L
+    private const val RESUME_RETRY_MAX = 10
 
     private const val AOD_ANIM_MS = 300L
     private const val AOD_STEP_MS = 16L
@@ -879,6 +884,9 @@ internal object SpatialRenderer {
             // 上（锁存没落地 / 压根没有 raise 来过）根本看不出来，退出时也没人再抬 ⇒ 锁屏缺图。
             raiseLockedNow("退出 AOD")
             forceDraw()
+            // 兜底（2026-12-06）：从应用前台灭屏时 `fgPaused` 是 true，`reregisterSensor` 会跳过；
+            // 这里主动踢一脚，让 `resumeDrive` 自己判断屏幕/重试（幂等：非 fgPaused 直接早退）。
+            resumeDrive("退出 AOD")
             HookRuntime.log(
                 "SPATIAL AOD 退出：亮度复位 + 解冻（aodDim=${"%.2f".format(aodDim)} " +
                     "dimTick=${dimTick != null} transFrozen=$transitionFrozen）",
@@ -1624,6 +1632,7 @@ internal object SpatialRenderer {
     }
 
     /** **启动（幂等）**：key 与 scope 都没变就直接返回；任一变化都要重建（挂载点会变）。 */
+    @Synchronized
     fun start(ctx: Context?, key: String, scope: Int) {
         if (key == runningKey && scope == runningScope) return
         if (ctx == null) {
@@ -1632,14 +1641,25 @@ internal object SpatialRenderer {
         }
         val app = ctx.applicationContext ?: ctx
         val h = ensureHandler()
+        val request = wallpaperLayers.requestStart()
         h.post {
+            if (!wallpaperLayers.isLatest(request)) return@post
+            stopInternal("重启")
+            if (!wallpaperLayers.begin(request)) return@post
             runCatching { startInternal(app, key, scope) }
-                .onFailure { HookRuntime.log("SPATIAL 启动异常：${it.javaClass.simpleName}: ${it.message}") }
+                .onFailure {
+                    HookRuntime.log("SPATIAL 启动异常：${it.javaClass.simpleName}: ${it.message}")
+                    runCatching { stopInternal("启动失败") }
+                }
         }
     }
 
     /** 停止并拆掉所有层（幂等）。 */
+    @Synchronized
     fun stop() {
+        SpatialWallpaperAlpha.awaitOriginalAlpha()
+        wallpaperLayers.cancel()
+        SpatialOverlay.onDisabled()
         val h = handler ?: return
         h.post { runCatching { stopInternal("主动停止") } }
     }
@@ -1654,7 +1674,6 @@ internal object SpatialRenderer {
     // ───────────────────────── GL 线程内 ─────────────────────────
 
     private fun startInternal(ctx: Context, key: String, scope: Int) {
-        stopInternal("重启")
         val t0 = SystemClock.elapsedRealtime()
 
         // 「空间壁纸锁屏景深」开关：**整条生命周期只读这一次**（语义同 scope —— 生效中改
@@ -1735,6 +1754,7 @@ internal object SpatialRenderer {
             // 忽略 buffer 的 alpha ⇒ 整块黑底盖住背景（Step 3 的"一格不差"会当场破功）。
             if (kind == KIND_SUBJECT) b.setOpaque(false)
             val mc = b.build()
+            wallpaperLayers.track(mc)
             val ms = Surface(mc)
             val mes = EGL14.eglCreateWindowSurface(
                 display, eglConfig, ms, intArrayOf(EGL14.EGL_NONE), 0,
@@ -1912,24 +1932,21 @@ internal object SpatialRenderer {
                 )
             }
         }
-        runCatching { txClass.getMethod("apply").invoke(tx) }
+        wallpaperLayers.mount(tx as android.view.SurfaceControl.Transaction)
 
         // 没挂上的 mount 直接销毁，并从列表里摘掉（否则渲染/清理会引用未挂载的 SC）
         if (mounted.size != mounts.size) {
             val drop = mounts.filter { it !in mounted }
             HookRuntime.log("SPATIAL 挂载结果：成功 ${mounted.size}/${mounts.size}，丢弃 ${drop.size} 个")
+            wallpaperLayers.discard(drop.map { it.sc })
             runCatching {
-                val tx2 = txClass.getConstructor().newInstance()
-                val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
                 for (m in drop) {
-                    runCatching { remove.invoke(tx2, m.sc) }
                     runCatching { m.surface.release() }
                     m.eglSurface?.let { es ->
                         display?.let { d -> runCatching { EGL14.eglDestroySurface(d, es) } }
                     }
                     m.eglSurface = null
                 }
-                txClass.getMethod("apply").invoke(tx2)
             }
             mounts.clear()
             mounts.addAll(mounted)
@@ -2086,6 +2103,11 @@ internal object SpatialRenderer {
                     // 亮屏：系统会停掉这条非 wake-up 传感器且不自动恢复 ⇒ 强制重注册；
                     // 但「锁屏档 + 已解锁」时不注册（2026-11-29 抗耗电，见 [GYRO_PERIOD_US]）。
                     refreshSensor("亮屏", c ?: ctx)
+                    // 兜底（2026-12-07 上游）：`refreshSensor` → `reregisterSensor` 在 `fgPaused`
+                    // 时直接跳过，而「关闭 AOD + 从应用灭屏 + 黑屏 >10s 后直接进桌面」这条路径上
+                    // `setState` 不产生变化 ⇒ 闸门不会补 `resumeDrive`，传感器再也回不来。
+                    // 主动踢一脚，由它自己判 `fgPaused` / `screenOn` / 重试（幂等）。
+                    resumeDrive("亮屏")
                     // 息屏时摘下的层在这里挂回去（2026-11-28），必须在补帧之前。
                     attachLayersAfterAod()
                     // **亮屏当帧补一帧**（2026-11-18）：不补的话，层里停着的是 AOD 那帧
@@ -2168,12 +2190,20 @@ internal object SpatialRenderer {
      * 姿态不重置 —— 陀螺是**积分**出来的，`yaw/pitch` 接着上一帧走，
      * 冻结期间转过的角度会在恢复后自然追上，不会甩。
      */
-    private fun resumeDrive(why: String) {
+    private fun resumeDrive(why: String, retries: Int = 0) {
         val h = handler ?: return
         h.post {
             if (runningKey == null || !fgPaused) return@post
             if (!ForegroundGate.screenOn()) {
-                HookRuntime.log("SPATIAL 恢复驱动跳过（灭屏，交给亮屏广播）")
+                // ⚠️ **不能一次性放弃**（2026-12-06 真机）：亮屏进锁屏时 PowerManager 可能
+                // 还没 ready，这里早退后 `publish` 不会再发一次（`zone == z` 早退）⇒
+                // `fgPaused` 永远停在 true，传感器再也不注册。
+                // 典型路径：应用前台 → 电源键进 AOD → 再按一下回锁屏（fgPaused 从 APP 带过来）。
+                if (retries >= RESUME_RETRY_MAX) {
+                    HookRuntime.log("SPATIAL 恢复驱动放弃（重试 $retries 次仍灭屏）")
+                    return@post
+                }
+                h.postDelayed({ runCatching { resumeDrive("$why·重试${retries + 1}", retries + 1) } }, RESUME_RETRY_MS)
                 return@post
             }
             val ctx = HookRuntime.appContext() ?: return@post
@@ -2533,17 +2563,7 @@ internal object SpatialRenderer {
         screenReceiver = null
         gravityListener = null
         sensorManager = null
-        runCatching {
-            if (mounts.isNotEmpty()) {
-                val txClass = Class.forName(
-                    "android.view.SurfaceControl\$Transaction", false, javaClass.classLoader,
-                )
-                val tx = txClass.getConstructor().newInstance()
-                val remove = txClass.getMethod("remove", android.view.SurfaceControl::class.java)
-                for (m in mounts) remove.invoke(tx, m.sc)
-                txClass.getMethod("apply").invoke(tx)
-            }
-        }
+        wallpaperLayers.detach()
         runCatching { if (textures.any { it != 0 }) GLES20.glDeleteTextures(layerCount, textures, 0) }
         runCatching { if (depthTex != 0) GLES20.glDeleteTextures(1, intArrayOf(depthTex), 0) }
         depthTex = 0
@@ -2901,6 +2921,7 @@ internal object SpatialRenderer {
 
     /** 画指定的一份（返回耗时 ms；失败返回 -1）。 */
     private fun drawMount(m: Mount): Long {
+        if (!wallpaperLayers.acceptingLayers) return 0L
         // 诊断（2026-11-26）：三个 `?: return -1` 是静默的，日志只看到「耗时 1ms」却查不到原因。
         val d = display
         val c = context
