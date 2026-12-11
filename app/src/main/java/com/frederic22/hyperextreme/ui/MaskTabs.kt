@@ -127,6 +127,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.glass.GlassDropdownPreference
 import top.yukonga.miuix.kmp.glass.GlassTextField
+import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import java.io.File
@@ -1627,24 +1628,6 @@ internal fun SystemUiDetail(state: MaskUiState) {
                     )
                 }
             }
-        }
-
-        // 「进入AOD时开启效果」（2026-12-06 / 上游 1102008 ~ 1102014，**默认关**）。
-        // 上游最终只剩模糊一档：AOD 进出时给 `NotificationShadeWindowView` 下窗口级背后模糊
-        // （七档 magicType 下拉在 1102014 整段删除）。Alive 壁纸激活时自动让路。
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp)
-                .padding(top = 12.dp),
-            insideMargin = PaddingValues(0.dp),
-        ) {
-            SwitchRow(
-                title = "进入AOD时开启效果",
-                summary = "锁屏应用模块壁纸时该选项效果不可见",
-                checked = state.aodBlur,
-                onCheckedChange = { state.applyAodBlur(it) },
-            )
         }
     }
 }

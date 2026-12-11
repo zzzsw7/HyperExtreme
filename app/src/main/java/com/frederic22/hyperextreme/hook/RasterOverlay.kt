@@ -416,20 +416,6 @@ internal object RasterOverlay {
         v.scaleY = leashScale
     }
 
-    /**
-     * 压暗渐变期间重录一帧（2026-12-06 / 上游 1102018）。
-     *
-     * `uDim` 只在 `onDraw` 里从 [RasterRenderer.aodDimValue] 读 —— 渐变每 16ms 改一次值，
-     * 不 invalidate 就停在第一个中间值：退出 AOD 时主体还是暗的（真机复现）。
-     */
-    fun refreshDim() {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            runCatching { view?.invalidate() }
-        } else {
-            mainHandler.post { runCatching { view?.invalidate() } }
-        }
-    }
-
     /** 进入 AOD：**只淡出，不动 scale**（理由同空间壁纸：系统已经把祖先缩了 5%）。 */
     fun onEnterAod() {
         if (Looper.myLooper() == Looper.getMainLooper()) enterAodOnMain()

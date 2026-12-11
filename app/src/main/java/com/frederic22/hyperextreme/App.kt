@@ -8,7 +8,6 @@ import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.AodState
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.MaskStore
-import com.frederic22.hyperextreme.data.UiFlags
 import com.frederic22.hyperextreme.data.ParallaxCoverFlag
 import com.frederic22.hyperextreme.data.ParallaxFeed
 import com.frederic22.hyperextreme.data.LogoFlag
@@ -124,9 +123,6 @@ class App : Application() {
             // settings / updater 进程里的 hook 只认属性（读不到模块私有 prefs），
             // `debug.*` 不持久化 ⇒ 每次启动都要补回，否则重开机后换过的 logo 会打回原版。
             LogoFlag.push(prefs.logoSettingsOn, prefs.logoUpdaterOn, prefs.logoDimen)
-            // 「进入AOD时开启效果」+「非全屏AOD连续过渡」（2026-12-06 / 上游 1102008、1102024）：
-            // 两个开关都在 SystemUI 侧读属性，`debug.*` 不持久化 ⇒ 每次启动补推。
-            UiFlags.push(prefs.aodBlur, prefs.aliveDeskAod)
             // 开关开着但图可能失效（重装/换图）——启动时再推一次给 miwallpaper。
             if (prefs.parallaxCoverDesktop) {
                 Thread { runCatching { ParallaxFeed.push(this) } }.apply { isDaemon = true }.start()

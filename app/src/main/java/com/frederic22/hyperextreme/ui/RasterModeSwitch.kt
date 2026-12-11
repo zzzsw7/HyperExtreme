@@ -12,11 +12,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -72,29 +67,18 @@ internal fun RasterModeTabRow(
     backdrop: Backdrop?,
     modifier: Modifier = Modifier,
 ) {
-    // 2026-12-04（上游 1102007①）：miuix `GlassSegmentedTabRow` 内部是
-    // `LaunchedEffect(index, settleGeneration, …)` **双 key** —— 抬手时它的 `finally` 会
-    // `settleGeneration++`（重启一次），pager 滚过中点后 `index` 变又重启一次，
-    // 第二次打断第一次的 `Animatable.animateTo` ⇒ 指示器「滑一下、顿一下、再滑」。
-    // 绕开：`selected` 改用**点击时立即跟随**的本地状态，让两个 key 同帧变。
-    // ⚠️ 临时补丁，miuix 修好后删（上游同样标注）。
-    var localSelected by remember { mutableIntStateOf(selected) }
-    LaunchedEffect(selected) { localSelected = selected }
-    val sel = localSelected
-    val select: (Int) -> Unit = { localSelected = it; onSelect(it) }
-
     if (backdrop != null) {
         GlassSegmentedTabRow(
             tabs = MODE_TABS,
-            selectedIndex = sel,
-            onSelect = select,
+            selectedIndex = selected,
+            onSelect = onSelect,
             backdrop = backdrop,
             modifier = modifier,
         )
     } else {
         FlatSegmentedTabRow(
-            selected = sel,
-            onSelect = select,
+            selected = selected,
+            onSelect = onSelect,
             modifier = modifier,
         )
     }

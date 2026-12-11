@@ -18,7 +18,6 @@ import com.frederic22.hyperextreme.data.AppRestarter
 import com.frederic22.hyperextreme.data.ActivationState
 import com.frederic22.hyperextreme.data.LogoFlag
 import com.frederic22.hyperextreme.data.LogoStore
-import com.frederic22.hyperextreme.data.UiFlags
 import com.frederic22.hyperextreme.data.MaskPrefs
 import com.frederic22.hyperextreme.data.MaskRole
 import com.frederic22.hyperextreme.data.MaskStore
@@ -244,9 +243,6 @@ class MaskUiState(
 
     /** 「强制锁屏元素深浅模式」主开关（默认关，见 `MaskPrefs.forceToneMode`）。 */
     var forceToneMode by mutableStateOf(prefs.forceToneMode)
-
-    /** 「进入AOD时开启效果」（2026-12-06 / 上游 1102008~1102014，默认关，见 `MaskPrefs.aodBlur`）。 */
-    var aodBlur by mutableStateOf(prefs.aodBlur)
 
     /** 7 个元素的强制档位：0=保持系统判定 / 1=浅色 / 2=深色（`MaskPrefs.FORCE_TONE_*`）。 */
     var forceToneStatusBar by mutableStateOf(prefs.forceToneStatusBar)
@@ -767,18 +763,6 @@ class MaskUiState(
     fun applyForceToneMode(value: Boolean) {
         forceToneMode = value
         prefs.setForceToneMode(value)
-    }
-
-    /**
-     * 切换「进入AOD时开启效果」（AOD 窗口级背后模糊）。
-     *
-     * SystemUI 侧只认系统属性（读不到模块私有 prefs），所以写完立刻补推一次；
-     * 同一个属性组里还有「非全屏AOD连续过渡」，一起推（见 [UiFlags]）。
-     */
-    fun applyAodBlur(value: Boolean) {
-        aodBlur = value
-        prefs.setAodBlur(value)
-        UiFlags.push(value, prefs.aliveDeskAod)
     }
 
     /** 6 个元素的强制档位（0=保持系统判定 / 1=浅色 / 2=深色）。 */
