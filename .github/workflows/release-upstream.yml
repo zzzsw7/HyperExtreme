@@ -140,10 +140,14 @@ jobs:
             git add -A .github/workflows
             git commit --amend --no-edit
           fi
-          # 令牌是一次性的：清空后随合并结果一起推回，下一轮就不会再强制发版。
-          if [ -f ci/FORCE_RELEASE ]; then
+          # 令牌是一次性的：清空后必须**提交**再推回，否则推出去的仍是旧内容
+          # （2026-12-11 踩过：只做了 git add、没 commit，5 个仓库的令牌一直留在仓库里，
+          #   下一轮 cron 会再强制发一版）。
+          # `-s` = 文件存在且非空，避免空文件也占一个提交。
+          if [ -s ci/FORCE_RELEASE ]; then
             : > ci/FORCE_RELEASE
             git add ci/FORCE_RELEASE
+            git commit -m "ci: clear the force-release token [skip ci]"
           fi
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
