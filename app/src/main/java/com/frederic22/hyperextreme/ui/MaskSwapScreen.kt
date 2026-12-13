@@ -21,7 +21,6 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -58,8 +57,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.VectorPath
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.font.FontWeight
@@ -82,14 +83,14 @@ import com.frederic22.hyperextreme.ui.icons.CheckCircleOutlineIcon
 import com.frederic22.hyperextreme.ui.icons.ErrorOutlineIcon
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.MiuixScrollBehavior
 import top.yukonga.miuix.kmp.basic.Scaffold
 import top.yukonga.miuix.kmp.basic.rememberTopAppBarState
 import top.yukonga.miuix.kmp.glass.GlassIconButton
-import top.yukonga.miuix.kmp.glass.GlassNavigationBar
+import top.yukonga.miuix.kmp.glass.GlassNavigationBarDefaults
 import top.yukonga.miuix.kmp.glass.GlassNavigationItem
+import top.yukonga.miuix.kmp.glass.RealtimeGlassNavigationBar
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
 import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.glass.GlassMotion
@@ -97,7 +98,7 @@ import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.CardDefaults
 import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.glass.GlassDialogButtonDefaults
+import top.yukonga.miuix.kmp.glass.GlassDialogButton
 import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
 import com.frederic22.hyperextreme.ui.icons.ChevronBackwardIcon
 import com.frederic22.hyperextreme.ui.icons.HomeIcon
@@ -106,7 +107,14 @@ import com.frederic22.hyperextreme.ui.icons.RefreshIcon
 import com.frederic22.hyperextreme.ui.icons.SettingsIcon
 import com.frederic22.hyperextreme.ui.icons.TuneIcon
 import top.yukonga.miuix.kmp.theme.LocalDismissState
+import top.yukonga.miuix.kmp.material.GlassColorBlendMode
+import top.yukonga.miuix.kmp.material.GlassColorLayer
+import top.yukonga.miuix.kmp.material.GlassEdgeStrokes
+import top.yukonga.miuix.kmp.material.GlassMaterial
+import top.yukonga.miuix.kmp.material.GlassMaterials
 import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.yukonga.miuix.kmp.theme.ThemeController
+import kotlin.math.abs
 import top.yukonga.miuix.kmp.utils.PagerGestureNestedScrollConnection
 import top.yukonga.miuix.kmp.utils.PagerNavigationSpringSpec
 import top.yukonga.miuix.kmp.utils.pagerGestureOverride
@@ -170,7 +178,7 @@ private enum class Tab(val label: String, val icon: ImageVector) {
 }
 
 @Composable
-fun MaskSwapApp(onDarkModeChange: (Boolean) -> Unit = {}) {
+fun MaskSwapApp(onDarkModeChange: (Boolean, Boolean) -> Unit = { _, _ -> }) {
     val context = LocalContext.current
     val prefs = remember { MaskPrefs(context) }
     var themeMode by remember { mutableStateOf(ThemeMode.of(prefs.themeMode)) }
@@ -205,7 +213,7 @@ private fun MaskSwapShell(
     backdrop: LayerBackdrop,
     onThemeModeChange: (ThemeMode) -> Unit,
     onMonetChange: (Boolean) -> Unit,
-    onDarkModeChange: (Boolean) -> Unit,
+    onDarkModeChange: (Boolean, Boolean) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -231,6 +239,11 @@ private fun MaskSwapShell(
         ThemeMode.LIGHT -> false
         ThemeMode.SYSTEM -> isSystemInDarkTheme()
     }
+    val homeTheme = if (state.keepHomeDark && !isDark) {
+        rememberThemeController(ThemeMode.DARK, state.monetColor)
+    } else {
+        null
+    }
     // 顶栏右上角的重启按钮：一级四个页签 + 二级页共用一个弹窗（`RestartDialog`）。
     var askRestartAod by remember { mutableStateOf(false) }
 
@@ -241,7 +254,8 @@ private fun MaskSwapShell(
 
     // 系统栏/导航条的图标明暗跟着【应用】主题走：SDK 默认判定读的是系统配置，
     // 应用强制浅色而系统是深色时，状态栏图标会看不见。
-    LaunchedEffect(isDark) { onDarkModeChange(isDark) }
+    val statusBarDark = isDark || (state.keepHomeDark && pagerState.currentPage == Tab.Home.ordinal)
+    LaunchedEffect(isDark, statusBarDark) { onDarkModeChange(isDark, statusBarDark) }
 
     LaunchedEffect(state.revision) {
         state.reloadPreviews()
@@ -330,58 +344,60 @@ private fun MaskSwapShell(
                         beyondViewportPageCount = 1,
                     ) { page ->
                         val tab = Tab.entries[page]
-                        TabHost(
-                            title = tab.label,
-                            onRestartAod = { askRestartAod = true },
-                            // 关于页照 miuix demo：顶栏不展开大标题（body 用 logo 当大标题），
-                            // 顶栏小标题在 logo 区滚过 35% 之后才浮现。
-                            expandable = tab != Tab.About,
-                            titleFadeDistance = if (tab == Tab.About) 220.dp else null,
-                            // 主页：无滚动 ⇒ 顶栏三项全钉死（无标题 / 玻璃钮常驻 / 模糊带常驻）。
-                            chromeAlwaysOn = tab == Tab.Home,
-                            // 主页不画底部渐隐纱（它自己那条整片模糊已覆盖底部），其余三页保留。
-                            //
-                            // 2026-11-25 归因实验结论（用户实测）：功能页 ↔ 设置页的切页掉帧
-                            // **确实来自这条** `progressiveTextureBlur`（1070039 给所有非主页
-                            // 新增的唯一一项每帧成本）。用户决定保留视觉，改为跟进 miuix 0.9.5-rc01
-                            // 的模糊管线优化（1D 着色器特化 / 只在最终 pass 反预乘 / 跳过零模糊层
-                            // / 避免渐进模糊自失效循环）来抵这笔开销。
-                            bottomFade = tab != Tab.Home,
-                        ) {
-                            when (tab) {
-                                // 主页（2026-10-29：状态卡搬回最上面、「去选图替换」按钮已删；
-                                // 2026-11-08：「当前运行」卡可直点进二级页 ⇒ 走同一个 onOpen）
-                                Tab.Home -> HomeTab(
-                                    state = state,
-                                    onOpen = { page -> MaskDetailActivity.start(context, page) },
-                                    // 空态点卡片 → 切到「功能」页签（用户 2026-11-24 指定）。
-                                    //
-                                    // 2026-11-25：改走底栏同一个入口 —— `AppPagerState.animateToPage`
-                                    // 先钉住 `selectedPage`，再用 `springAnimateToPage`（miuix 的
-                                    // `PagerNavigationSpringSpec`，与手指松手同一个 spec）。原来直接调
-                                    // `pagerState.animateScrollToPage`：曲线不同，而且绕过了 AppPagerState，
-                                    // 底栏选中块要等 `LaunchedEffect(currentPage) → syncPage()` 才追过去
-                                    // ⇒ 观感是「页面先滑、块后到」，与底栏点击不一致（用户报）。
-                                    onGoFunction = { appPagerState.animateToPage(Tab.Function.ordinal) },
-                                )
+                        PageTheme(if (tab == Tab.Home) homeTheme else null) {
+                            TabHost(
+                                title = tab.label,
+                                onRestartAod = { askRestartAod = true },
+                                // 关于页照 miuix demo：顶栏不展开大标题（body 用 logo 当大标题），
+                                // 顶栏小标题在 logo 区滚过 35% 之后才浮现。
+                                expandable = tab != Tab.About,
+                                titleFadeDistance = if (tab == Tab.About) 220.dp else null,
+                                // 主页：无滚动 ⇒ 顶栏三项全钉死（无标题 / 玻璃钮常驻 / 模糊带常驻）。
+                                chromeAlwaysOn = tab == Tab.Home,
+                                // 主页不画底部渐隐纱（它自己那条整片模糊已覆盖底部），其余三页保留。
+                                //
+                                // 2026-11-25 归因实验结论（用户实测）：功能页 ↔ 设置页的切页掉帧
+                                // **确实来自这条** `progressiveTextureBlur`（1070039 给所有非主页
+                                // 新增的唯一一项每帧成本）。用户决定保留视觉，改为跟进 miuix 0.9.5-rc01
+                                // 的模糊管线优化（1D 着色器特化 / 只在最终 pass 反预乘 / 跳过零模糊层
+                                // / 避免渐进模糊自失效循环）来抵这笔开销。
+                                bottomFade = tab != Tab.Home,
+                            ) {
+                                when (tab) {
+                                    // 主页（2026-10-29：状态卡搬回最上面、「去选图替换」按钮已删；
+                                    // 2026-11-08：「当前运行」卡可直点进二级页 ⇒ 走同一个 onOpen）
+                                    Tab.Home -> HomeTab(
+                                        state = state,
+                                        onOpen = { page -> MaskDetailActivity.start(context, page) },
+                                        // 空态点卡片 → 切到「功能」页签（用户 2026-11-24 指定）。
+                                        //
+                                        // 2026-11-25：改走底栏同一个入口 —— `AppPagerState.animateToPage`
+                                        // 先钉住 `selectedPage`，再用 `springAnimateToPage`（miuix 的
+                                        // `PagerNavigationSpringSpec`，与手指松手同一个 spec）。原来直接调
+                                        // `pagerState.animateScrollToPage`：曲线不同，而且绕过了 AppPagerState，
+                                        // 底栏选中块要等 `LaunchedEffect(currentPage) → syncPage()` 才追过去
+                                        // ⇒ 观感是「页面先滑、块后到」，与底栏点击不一致（用户报）。
+                                        onGoFunction = { appPagerState.animateToPage(Tab.Function.ordinal) },
+                                    )
 
-                                // 一级功能页现在只有两张入口卡片，真正的内容在二级页（独立 Activity）里。
-                                Tab.Function -> FunctionHome(onOpen = { page ->
-                                    MaskDetailActivity.start(context, page)
-                                })
+                                    // 一级功能页现在只有两张入口卡片，真正的内容在二级页（独立 Activity）里。
+                                    Tab.Function -> FunctionHome(onOpen = { page ->
+                                        MaskDetailActivity.start(context, page)
+                                    })
 
-                                Tab.Settings -> SettingsTab(state, onThemeModeChange = { mode ->
-                                    state.applyThemeMode(mode)
-                                    onThemeModeChange(mode)
-                                }, onMonetChange = onMonetChange)
+                                    Tab.Settings -> SettingsTab(state, onThemeModeChange = { mode ->
+                                        state.applyThemeMode(mode)
+                                        onThemeModeChange(mode)
+                                    }, onMonetChange = onMonetChange)
 
-                                // 关于页：只有**停在它上面**时才让动态背景跑（2026-11-25）。
-                                // `selectedPage` 在底栏导航时立刻变、手滑时过半变，够用；
-                                // 这个读取只发生在 About 这一页的组合作用域里，不会拖累其它页重组。
-                                Tab.About -> AboutTab(
-                                    state = state,
-                                    visible = appPagerState.selectedPage == Tab.About.ordinal,
-                                )
+                                    // 关于页：只有**停在它上面**时才让动态背景跑（2026-11-25）。
+                                    // `selectedPage` 在底栏导航时立刻变、手滑时过半变，够用；
+                                    // 这个读取只发生在 About 这一页的组合作用域里，不会拖累其它页重组。
+                                    Tab.About -> AboutTab(
+                                        state = state,
+                                        visible = appPagerState.selectedPage == Tab.About.ordinal,
+                                    )
+                                }
                             }
                         }
                     }
@@ -404,26 +420,13 @@ private fun MaskSwapShell(
                 //
                 // 位置由组件自己的 `defaultWindowInsetsPadding` 决定（系统导航条 inset + 官方
                 // 浮动边距）；两侧各留 24dp 等价于原来"0.88 屏宽"。
-                //
-                // ⚠️ **rc01 把「手势区 inset ≤ 16dp」时的浮动边距从 28dp 降到了 20dp**
-                //（`GlassNavigationBar.kt` 的 `floatingMargin` 分支）⇒ 真机表现是
-                //「关掉手势提示线（小白条）后底栏比原来低 8dp，开着时不变」。这里补回差值。
-                // 硬编码 8dp = 28 - 20；上游以后再动这个分支，这里要跟着调。
-                val navBarBottom = with(LocalDensity.current) {
-                    WindowInsets.navigationBars.getBottom(this).toDp()
-                }
-                val navBottomCompensation = if (navBarBottom <= 16.dp) 8.dp else 0.dp
-                GlassNavigationBar(
-                    items = Tab.entries.map { item ->
-                        GlassNavigationItem(icon = item.icon, label = item.label)
-                    },
-                    selectedIndex = appPagerState.selectedPage,
-                    onSelect = { appPagerState.animateToPage(it) },
+                AppNavigationBar(
+                    pager = appPagerState,
+                    homeTheme = homeTheme,
                     backdrop = backdrop,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(horizontal = 24.dp)
-                        .padding(bottom = navBottomCompensation),
+                        .padding(horizontal = 24.dp),
                 )
 
                 // ===== 弹窗（必须留在 Scaffold 子树内：miuix 的 overlay 靠 MiuixPopupHost 消费）=====
@@ -539,6 +542,148 @@ private fun MaskSwapShell(
     }
 }
 
+@Composable
+private fun PageTheme(controller: ThemeController?, content: @Composable () -> Unit) {
+    if (controller == null) content() else MiuixTheme(controller = controller, content = content)
+}
+
+@Composable
+private fun AppNavigationBar(
+    pager: AppPagerState,
+    homeTheme: ThemeController?,
+    backdrop: LayerBackdrop,
+    modifier: Modifier = Modifier,
+) {
+    val homePage = Tab.Home.ordinal
+    val returningHome = homeTheme != null && pager.isNavigating && pager.selectedPage == homePage
+    val homeFraction = if (homeTheme == null) {
+        0f
+    } else {
+        // 点底栏回主页时按整段行程过渡；手拖时以一页为基准，跟随主页的可见比例。
+        val distance = if (returningHome) {
+            abs(pager.navigationStartPosition - homePage).coerceAtLeast(1f)
+        } else {
+            1f
+        }
+        (1f - abs(pager.pagePosition - homePage) / distance).coerceIn(0f, 1f)
+    }
+    val appColors = MiuixTheme.colorScheme
+    val homeColors = if (homeFraction > 0f) homeTheme?.currentColors() else null
+    val dynamicColor = MiuixTheme.isDynamicColor
+    val appSelectedColor = if (dynamicColor) appColors.primary else appColors.onBackground
+    val appMaterial = GlassNavigationBarDefaults.material()
+    val appStroke = GlassNavigationBarDefaults.stroke()
+    val appIndicator = GlassNavigationBarDefaults.indicatorColor()
+    val appPressedIndicator = GlassNavigationBarDefaults.indicatorPressedColor()
+    val fallbackColors = if (homeColors != null && !isRuntimeShaderSupported()) {
+        appColors.copy(surfaceContainer = lerp(appColors.surfaceContainer, homeColors.surfaceContainer, homeFraction))
+    } else {
+        appColors
+    }
+    val homeIndicator = if (dynamicColor && homeColors != null) homeColors.primary else Color.White
+    val homeMaterial = if (dynamicColor && homeColors != null) {
+        GlassMaterials.PuredThinGlassDark.copy(
+            third = GlassColorLayer(homeColors.surfaceContainerHigh.copy(alpha = 0.6f), GlassColorBlendMode.SrcOver),
+        )
+    } else {
+        GlassMaterials.PuredThinGlassDark
+    }
+    val darkStroke = GlassEdgeStrokes.MiddleDark
+    val selectedColor = lerp(
+        appSelectedColor,
+        homeColors?.let { if (dynamicColor) it.primary else it.onBackground } ?: appSelectedColor,
+        homeFraction,
+    )
+    val unselectedColor = lerp(appColors.onBackground, homeColors?.onBackground ?: appColors.onBackground, homeFraction)
+    val usePagerTint = homeTheme != null
+    val textStyles = MiuixTheme.textStyles
+    // 分页进度已经是动画值。图标使用矢量自身的颜色，避免底栏再给每帧颜色加一次补间。
+    val items = remember(usePagerTint, selectedColor, unselectedColor, pager.selectedPage) {
+        Tab.entries.map { tab ->
+            val icon = if (usePagerTint) {
+                val tint = if (tab.ordinal == pager.selectedPage) selectedColor else unselectedColor
+                tab.icon.withNavigationTint(tint)
+            } else {
+                tab.icon
+            }
+            GlassNavigationItem(icon = icon, label = tab.label)
+        }
+    }
+    MiuixTheme(
+        colors = fallbackColors,
+        textStyles = if (usePagerTint) {
+            textStyles.copy(footnote2 = textStyles.footnote2.copy(color = unselectedColor))
+        } else {
+            textStyles
+        },
+    ) {
+        RealtimeGlassNavigationBar(
+            items = items,
+            selectedIndex = pager.selectedPage,
+            onSelect = pager::animateToPage,
+            backdrop = backdrop,
+            modifier = modifier,
+            material = if (homeColors == null) appMaterial else mixNavigationMaterial(appMaterial, homeMaterial, homeFraction),
+            stroke = if (homeColors == null) appStroke else appStroke.copy(
+                primary = appStroke.primary.copy(color = lerp(appStroke.primary.color, darkStroke.primary.color, homeFraction)),
+                secondary = appStroke.secondary.copy(color = lerp(appStroke.secondary.color, darkStroke.secondary.color, homeFraction)),
+            ),
+            indicatorColor = lerp(appIndicator, homeIndicator.copy(alpha = 0.12f), homeFraction),
+            indicatorPressedColor = lerp(appPressedIndicator, homeIndicator.copy(alpha = 0.26f), homeFraction),
+            selectedColor = if (usePagerTint) Color.Unspecified else selectedColor,
+            unselectedColor = if (usePagerTint) Color.Unspecified else unselectedColor,
+        )
+    }
+}
+
+private fun ImageVector.withNavigationTint(color: Color): ImageVector {
+    val builder = ImageVector.Builder(
+        name = name,
+        defaultWidth = defaultWidth,
+        defaultHeight = defaultHeight,
+        viewportWidth = viewportWidth,
+        viewportHeight = viewportHeight,
+        tintColor = color,
+        autoMirror = autoMirror,
+    )
+    // 底栏的四个本地图标都由根级路径组成。
+    for (node in root) {
+        val path = node as VectorPath
+        builder.addPath(
+            pathData = path.pathData,
+            pathFillType = path.pathFillType,
+            name = path.name,
+            fill = path.fill,
+            fillAlpha = path.fillAlpha,
+            stroke = path.stroke,
+            strokeAlpha = path.strokeAlpha,
+            strokeLineWidth = path.strokeLineWidth,
+            strokeLineCap = path.strokeLineCap,
+            strokeLineJoin = path.strokeLineJoin,
+            strokeLineMiter = path.strokeLineMiter,
+            trimPathStart = path.trimPathStart,
+            trimPathEnd = path.trimPathEnd,
+            trimPathOffset = path.trimPathOffset,
+        )
+    }
+    return builder.build()
+}
+
+private fun mixNavigationMaterial(light: GlassMaterial, dark: GlassMaterial, fraction: Float): GlassMaterial =
+    light.copy(
+        first = mixGlassLayer(light.first, dark.first, fraction, 0.5f),
+        // 两层错开切换混合模式，切换点的透明度为零。
+        second = mixGlassLayer(checkNotNull(light.second), checkNotNull(dark.second), fraction, 0.4f),
+        third = mixGlassLayer(checkNotNull(light.third), checkNotNull(dark.third), fraction, 0.6f),
+    )
+
+private fun mixGlassLayer(light: GlassColorLayer, dark: GlassColorLayer, fraction: Float, switchAt: Float): GlassColorLayer =
+    when {
+        light.mode == dark.mode -> light.copy(color = lerp(light.color, dark.color, fraction))
+        fraction < switchAt -> light.copy(color = light.color.copy(alpha = light.color.alpha * (1f - fraction / switchAt)))
+        else -> dark.copy(color = dark.color.copy(alpha = dark.color.alpha * ((fraction - switchAt) / (1f - switchAt))))
+    }
+
 /**
  * 当前页顶栏的**展开态高度**（含状态栏留白）。
  *
@@ -609,10 +754,7 @@ internal fun rememberPageScroll(): ScrollState {
 private fun rememberPageBlurBackdrop(): LayerBackdrop? {
     if (!isRuntimeShaderSupported()) return null
     val surface = MiuixTheme.colorScheme.surface
-    return rememberLayerBackdrop {
-        drawRect(surface)
-        drawContent()
-    }
+    return rememberLayerBackdrop(onDrawUnderlay = { drawRect(surface) })
 }
 
 /**
@@ -925,11 +1067,8 @@ internal fun TabColumn(content: @Composable () -> Unit) {
             .verticalScroll(rememberPageScroll())
             // 顶部留白 = 顶栏展开态高度（[TabHost] 实测提供，2026-10-15 顶栏均匀模糊）：
             // 内容初始从顶栏下面开始，滚动时这段留白先滚走、内容从顶栏玻璃下穿过。
-            // 底部留白：给悬浮底栏留出空间，内容能滚到它下面，最后一项也不会被挡住。
-            // 2026-11-25 用户定 120 → **106dp**：滚到底时最后一张卡与底栏玻璃顶边正好留
-            // 24dp（106 - 底栏 54 - 浮动边距 28 = 24）。手势导航下成立；三键导航时底栏会上移，
-            // 间距相应变小（同一套 `GlassNavigationBar` 的 insets 逻辑，不是这里能控的）。
-            .padding(top = LocalTopBarHeight.current, bottom = 106.dp),
+            // 功能、设置和关于页共用这段滚动尾部留白，控制最后一张卡与悬浮底栏的距离。
+            .padding(top = LocalTopBarHeight.current, bottom = 94.dp),
     ) {
         content()
     }
@@ -1192,8 +1331,7 @@ internal fun deviceName(context: Context): String = runCatching {
  * ⚠️ **`danger` 的视觉变了**（2026-11-18 用户定「以官方为准」）：旧版是 **`error` 红底 +
  * `onError` 白字**，新版是**淡底 + 红字**。这是官方玻璃对话框的写法，视觉更轻。
  *
- * 函数签名与 `RowScope` 扩展不变 ⇒ 28 个调用点零改动；`weight(1f)` 保留在内部，
- * 外层的 `Row(SpaceBetween)` 照旧平分。
+ * `weight(1f)` 让一组弹窗按钮等宽分配。
  */
 @Composable
 internal fun RowScope.TextButtonLike(
@@ -1202,21 +1340,18 @@ internal fun RowScope.TextButtonLike(
     danger: Boolean = false,
     onClick: () -> Unit,
 ) {
-    // 所有弹窗的按钮都从这里出，振动统一加在这一层。
     val haptic = rememberClickHaptic()
-    // 用 miuix 的 Button 而不是 GlassDialogButton：前者走 squircleSurface + LocalIndication，
-    // 有平滑圆角与按压过渡；后者是 RoundedCornerShape + 瞬时按压遮罩（实测"突然"）。
-    // 配色直接借官方玻璃按钮那一套（返回的就是 basic 的 ButtonColors）。
-    Button(
-        onClick = { haptic(); onClick() },
+    GlassDialogButton(
+        onClick = {
+            haptic()
+            onClick()
+        },
         modifier = Modifier.weight(1f),
-        colors = GlassDialogButtonDefaults.buttonColors(
-            when {
-                danger -> GlassDialogButtonRole.Destructive
-                primary -> GlassDialogButtonRole.Primary
-                else -> GlassDialogButtonRole.Normal
-            },
-        ),
+        role = when {
+            danger -> GlassDialogButtonRole.Destructive
+            primary -> GlassDialogButtonRole.Primary
+            else -> GlassDialogButtonRole.Normal
+        },
     ) {
         Text(text = text, style = MiuixTheme.textStyles.button)
     }

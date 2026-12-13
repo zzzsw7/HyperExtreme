@@ -292,7 +292,7 @@ private fun CropScreen(key: String, onClose: () -> Unit) {
     // 玻璃弹窗的采样层：整页（含顶栏）。圆钮走 `fill`、不用 backdrop ⇒ 录进去也不会
     // 「自己采样自己」（对比 2026-11-27 那次 `prepareTreeImpl` 递归的前提）。
     val pageBackdrop: LayerBackdrop? = if (isRuntimeShaderSupported()) {
-        rememberLayerBackdrop { drawContent() }
+        rememberLayerBackdrop()
     } else {
         null
     }

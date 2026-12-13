@@ -412,7 +412,7 @@ private fun VideoTrimScreen(
     // （见画面层的 `drawWithContent`），backdrop 就能跟上视频。代价是播放期间固定
     // 有 8Hz 左右的层重录，实测不卡就留着。
     val canBlur = remember { isRuntimeShaderSupported() }
-    val cardBackdrop = if (canBlur) rememberLayerBackdrop { drawContent() } else null
+    val cardBackdrop = if (canBlur) rememberLayerBackdrop() else null
     // 只在 draw 阶段被读（订阅用），值变化只触发**重绘**、不触发重组。
     val repaintTick = remember { mutableIntStateOf(0) }
     LaunchedEffect(playing, cardBackdrop) {

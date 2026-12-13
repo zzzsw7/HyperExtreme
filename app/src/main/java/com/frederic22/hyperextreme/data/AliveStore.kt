@@ -35,7 +35,7 @@ internal data class AliveItem(
     val lockSubject: File?,
     val lockMask: File?,
     val createdAt: Long,
-    /** 息屏样式：[AliveStore.STYLE_QIHANG]（圆球）= 0，[AliveStore.STYLE_LIUGUANG]（相片）= 1。 */
+    /** 息屏样式：[AliveStore.STYLE_QIHANG]（圆球）= 0，[AliveStore.STYLE_LIUGUANG]（相片）= 1，星月 = 2，轻启 = 3，山脉 = 4，银河 = 5。 */
     val style: Int = AliveStore.STYLE_QIHANG,
     /** 「AOD 与锁屏一致」（2026-11-09）：true = AOD 用锁屏图算，false = 用 [aodSrc]（留光专用）。 */
     val aodFollowLock: Boolean = true,
@@ -68,7 +68,7 @@ internal data class AliveItem(
      * 就是 `null` —— UI 显示「新建」卡、不生成预览。别拿锁屏图兜底，
      * 那会让「新建卡」和「实际画面」对不上。
      */
-    val aodUsesLock: Boolean get() = style == AliveStore.STYLE_QIHANG || aodFollowLock
+    val aodUsesLock: Boolean get() = style != AliveStore.STYLE_LIUGUANG || aodFollowLock
     val effectiveAodSrc: File? get() = if (aodUsesLock) lock else aodSrc
 
     /** AOD 卡能不能点（只有「留光 + 关一致」才允许给 AOD 单独选图）。 */
@@ -139,6 +139,10 @@ internal object AliveStore {
 
     /** 息屏样式：留光（相片）。 */
     const val STYLE_LIUGUANG = 1
+    const val STYLE_XINGYUE = 2
+    const val STYLE_QINGQI = 3
+    const val STYLE_SHANMAI = 4
+    const val STYLE_YINHE = 5
 
     /** 卡片封面解码的短边（卡宽 45% × 屏宽 ≈ 540px）。 */
     const val CARD_SHORT_SIDE = 540
@@ -484,7 +488,7 @@ internal object AliveStore {
      * `^(aod\.png|(lock|desk)_…)$`，改主名就读不到），不能像导入图那样靠时间戳避让 ⇒
      * 草稿期写 `*.draft`，[commit] 时才转正。这样取消时正式文件一个字节都没动。
      */
-    class Draft internal constructor(original: AliveItem) {
+    class Draft internal constructor(private val original: AliveItem) {
 
         var item: AliveItem = original
             private set
@@ -494,6 +498,23 @@ internal object AliveStore {
 
         /** 本次逻辑删除的旧文件（[commit] 才物理删）。 */
         private val removed = LinkedHashSet<File>()
+
+        // AOD 缩略图及其刷新计数是派生缓存。换回同一来源后，草稿文件名也可能不同。
+        // 仅在请求退出时由 IO 线程执行。
+        fun hasChanges(): Boolean {
+            val current = item
+            if (current.copy(
+                    lock = original.lock, desktop = original.desktop, aodSrc = original.aodSrc,
+                    lockSubject = original.lockSubject, lockMask = original.lockMask,
+                    aod = original.aod, aodVer = original.aodVer,
+                ) != original
+            ) return true
+            return !sameDraftFile(current.lock, original.lock) ||
+                !sameDraftFile(current.desktop, original.desktop) ||
+                !sameDraftFile(current.aodSrc, original.aodSrc) ||
+                !sameDraftFile(current.lockSubject, original.lockSubject) ||
+                !sameDraftFile(current.lockMask, original.lockMask)
+        }
 
         private fun own(f: File): File = f.also { added.add(it) }
 

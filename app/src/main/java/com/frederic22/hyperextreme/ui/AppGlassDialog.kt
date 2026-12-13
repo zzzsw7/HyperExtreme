@@ -23,10 +23,9 @@ import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
  * `GlassDialog` 的 `backdrop` 是**必填**参数，19 处各写一遍容易漏；而且将来要整体回退成
  * 不透明弹窗、或统一换按钮样式，只改这一处。
  *
- * ## 按钮（2026-11-18 用户定）
+ * ## 按钮
  *
- * 内容区**继续用 [TextButtonLike]**（玻璃卡 + 无底色文字按钮）—— 这一轮只换外壳。
- * 官方 `GlassDialogButton` 是**填充按钮**，换过去要重排 `weight(1f)` 的布局，另开一轮。
+ * 内容区通过 [TextButtonLike] 使用官方平滑圆角按钮，行内按等宽分配。
  *
  * ## 玻璃背景
  *

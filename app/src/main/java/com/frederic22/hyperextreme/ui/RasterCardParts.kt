@@ -106,17 +106,25 @@ internal const val CARD_BADGE_CENTER_RATIO = 0.25f
 /** 删除钮里横杠的长度 ÷ 圆直径。 */
 internal const val DELETE_BAR_WIDTH_RATIO = 0.44f
 
-/** 卡片**常态**内描边：1dp 纯黑 alpha 0.1。 */
-internal val CARD_STROKE = Color.Black.copy(alpha = 0.1f)
 internal val CARD_STROKE_WIDTH = 1.dp
-/**
- * 「新建」卡在**玻璃浮页**上的描边（2026-11-18）。
- *
- * 比封面卡的 [CARD_STROKE]（黑 10%）更淡：新建卡底色已经压到 6%/14% 的 tonal，
- * 用 10% 的黑边会显得"一圈灰框"，5% 只是给边界一个极轻的落点。
- * ⚠️ 一级页卡片流**不加**描边 —— 那边底色是不透明实色，本来就有边界。
- */
-internal val NEW_CARD_STROKE = Color.Black.copy(alpha = 0.05f)
+
+/** 卡片常态内描边。浅色用纯黑，深色用纯白。 */
+@Composable
+internal fun cardStrokeColor(): Color = cardStrokeBaseColor().copy(alpha = 0.1f)
+
+/** 玻璃浮页「新建」卡使用更淡的描边。 */
+@Composable
+internal fun newCardStrokeColor(): Color = cardStrokeBaseColor().copy(alpha = 0.05f)
+
+@Composable
+private fun cardStrokeBaseColor(): Color =
+    if (MiuixTheme.colorScheme.surface.luminance() < 0.5f) Color.White else Color.Black
+
+@Composable
+internal fun Modifier.cardStroke(radius: Dp): Modifier {
+    val color = cardStrokeColor()
+    return squircleStroke({ CARD_STROKE_WIDTH }, { color }, radius)
+}
 
 /** 删除钮出现/消失时长（一级页与浮页槽位共用，用户 2026-11-03 定 0.15s）。 */
 internal const val BADGE_FADE_MS = 150
@@ -271,14 +279,23 @@ internal fun rememberCardSurface(): Color {
  *
  * 原来的 [rememberCardSurface] 是不透明实色（浅色往黑 lerp 6%、深色往白 lerp 14%），
  * 铺在玻璃浮页上就是"贴了一块实心板"。**玻璃上用这个函数代替它**。
- * ⚠️ 只有浮页（[RasterGroupSheet] / [AliveGroupSheet]）用它；一级页卡片流仍用
- * [rememberCardSurface]（那里不是玻璃底，透明卡会融进页面）。
+ * 浮页（[RasterGroupSheet] / [AliveGroupSheet]）用它在玻璃背景上铺半透明底色。
  */
 @Composable
 internal fun rememberGlassCardSurface(): Color {
     val cs = MiuixTheme.colorScheme
     val isDark = cs.surface.luminance() < 0.5f
     return cs.onBackground.copy(alpha = if (isDark) 36f / 255f else 15f / 255f)
+}
+
+@Composable
+private fun newCardSurface(): Color {
+    val colors = MiuixTheme.colorScheme
+    return if (colors.surface.luminance() < 0.5f) {
+        lerp(colors.surfaceContainerHigh, Color.White, 0.05f)
+    } else {
+        lerp(colors.surface, Color.Black, 0.05f)
+    }
 }
 
 /** 「新建」卡：深色底 + 蓝色圆形加号（视觉对齐系统锁屏编辑里的那张）。 */
@@ -288,12 +305,12 @@ internal fun NewCard(
     cardH: Dp,
     radius: Dp,
     modifier: Modifier,
-    /** 卡片底色。默认 `surfaceContainerHigh`（一级页卡片流用这个就够），浮页传 [rememberGlassCardSurface]。 */
-    surface: Color = MiuixTheme.colorScheme.surfaceContainerHigh,
+    /** 页面默认使用统一的新建卡底色，玻璃浮页传 [rememberGlassCardSurface]。 */
+    surface: Color = newCardSurface(),
     /**
      * 描边色，`null` = 不画（默认）。
      *
-     * 只有玻璃浮页传 [NEW_CARD_STROKE]：那边底色是低透明度 tonal，没有边就分不出卡片边界；
+     * 只有玻璃浮页传 [newCardStrokeColor]：那边底色是低透明度 tonal，没有边就分不出卡片边界；
      * 一级页卡片流底色是不透明实色，不需要。
      */
     stroke: Color? = null,
@@ -399,7 +416,6 @@ internal fun PickCard(
                 cardH = cardH,
                 radius = radius,
                 modifier = Modifier,
-                surface = surface,
                 enabled = enabled,
                 onClick = onPick,
             )
@@ -409,7 +425,7 @@ internal fun PickCard(
                     .fillMaxSize()
                     .squircleClip(radius)
                     .background(surface)
-                    .squircleStroke({ CARD_STROKE_WIDTH }, { CARD_STROKE }, radius)
+                    .cardStroke(radius)
                     .clickable(enabled = enabled, onClick = onPick),
             ) {
                 CardImage(bitmap, Modifier.fillMaxSize())

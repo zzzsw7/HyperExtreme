@@ -678,6 +678,9 @@ class MaskPrefs(context: Context) {
     val hideHomeStatusCard: Boolean
         get() = prefs.getBoolean(KEY_HIDE_HOME_STATUS_CARD, false)
 
+    val keepHomeDark: Boolean
+        get() = prefs.getBoolean(KEY_KEEP_HOME_DARK, false)
+
     /**
      * 「主页背景同步应用状态」（2026-11-25 用户要求，**默认开**）。
      *
@@ -1093,6 +1096,10 @@ class MaskPrefs(context: Context) {
         prefs.edit().putBoolean(KEY_HIDE_HOME_STATUS_CARD, value).commit()
     }
 
+    fun setKeepHomeDark(value: Boolean) {
+        prefs.edit().putBoolean(KEY_KEEP_HOME_DARK, value).commit()
+    }
+
     fun setHomeBgFollowApp(value: Boolean) {
         prefs.edit().putBoolean(KEY_HOME_BG_FOLLOW_APP, value).commit()
     }
@@ -1351,6 +1358,7 @@ class MaskPrefs(context: Context) {
         const val KEY_MONET_COLOR = "monet_color"
         /** 「隐藏主页激活卡片」（2026-11-25）：仅模块已激活时生效，默认关。 */
         const val KEY_HIDE_HOME_STATUS_CARD = "hide_home_status_card"
+        private const val KEY_KEEP_HOME_DARK = "keep_home_dark"
         /** 「主页背景同步应用状态」（2026-11-25）：默认开，壁纸跟正在应用的那条链走。 */
         const val KEY_HOME_BG_FOLLOW_APP = "home_bg_follow_app"
 

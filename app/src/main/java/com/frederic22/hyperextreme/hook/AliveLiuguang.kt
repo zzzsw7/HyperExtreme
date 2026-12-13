@@ -93,7 +93,14 @@ internal object AliveLiuguang {
     const val EXIT_DELAY_MS = 150L
 
     /** 采样结果。renderer 每帧读一次，**不要 new**。 */
+    private val motion get() = AliveMaskFrames.sequence.motion
+    private val fullScale get() = if (motion != null) maxOf(SCALE_FULL, aspect) else SCALE_FULL
+    private var fromBlur = 0f
+    private var fromSubject = 1f
+    private var duration = 0L
+
     class State {
+        var blur = 0f
         /** 相纸边长 / 屏宽。 */
         var scale = SCALE_FULL
         /** 倾角（度）。 */
@@ -209,7 +216,7 @@ internal object AliveLiuguang {
      */
     fun remainingMs(): Long = synchronized(lock) {
         if (!running) return 0L
-        val total = if (entering) OPEN_TOTAL_MS else CLOSE_TOTAL_MS
+        val total = duration
         val used = (if (holdAt != 0L) holdAt else android.os.SystemClock.elapsedRealtime()) - startAt
         (total - used).coerceAtLeast(0L)
     }
@@ -235,17 +242,20 @@ internal object AliveLiuguang {
      *
      * AOD 图与锁屏图相同时（「AOD 与锁屏一致」）两边同图，alpha 怎么走都无感。
      */
-    fun start(enter: Boolean, now: Long, delayMs: Long = 0L, fromDesktop: Boolean = false) {
+    fun start(enter: Boolean, now: Long, delayMs: Long = 0L, fromDesktop: Boolean = false, geomMs: Long) {
         var pfFrom = 0
         var pfStep = 0
         synchronized(lock) {
             deskEntry = enter && fromDesktop
+            duration = geomMs
+            fromBlur = state.blur
+            fromSubject = state.subjectAlpha
             fromScale = state.scale
             fromRot = state.rot
             fromY = state.centerY
             fromMicros = state.micros
             fromContent = state.content
-            if (enter) {
+            if (enter && motion == null) {
                 // 进入时起点必须落成 0：上一次退出后如果停在 1，这一进来就是「AOD 图硬切」
                 state.photoAlpha = 0f
             }
@@ -257,7 +267,7 @@ internal object AliveLiuguang {
             holdCount = 0
             running = true
             pfFrom = if (enter) AliveMaskFrames.FRAMES - 1 else AliveMaskFrames.indexOf(fromMicros)
-            pfStep = if (enter) -2 else 2
+            pfStep = if (enter) -AliveMaskFrames.step else AliveMaskFrames.step
         }
         // 立刻预取起点附近的几帧（方向 = 播放方向）。
         // ⚠️ 放在锁外：`AliveMaskFrames` 自己有锁，别嵌套
@@ -295,12 +305,13 @@ internal object AliveLiuguang {
     fun reset() = snapTo(false)
 
     private fun applyEnd(aod: Boolean) {
-        state.scale = if (aod) SCALE_AOD else SCALE_FULL
-        state.rot = if (aod) ROT_AOD else 0f
+        state.blur = if (aod) motion?.blurAod ?: 0f else 0f
+        state.scale = if (!aod) fullScale else motion?.scaleAod ?: SCALE_AOD
+        state.rot = if (aod && motion == null) ROT_AOD else 0f
         state.centerY = if (aod) CENTER_Y_AOD else CENTER_Y_FULL
         state.micros = if (aod) 0L else AliveMaskFrames.END_MICROS
         state.frame = AliveMaskFrames.indexOf(state.micros)
-        state.content = if (aod) 1f else aspect / SCALE_FULL
+        state.content = if (!aod) aspect / fullScale else if (motion != null) AliveMaskMotion.CONTENT else 1f
         // 照片 alpha（官方槽 7，`u_photo_alpha`）：**AOD = 1 / 锁屏 = 0**（paired 语义，
         // 两端终态都是「对方那张图」）。这里必须按状态落值 —— 一律写 1 的话，
         // `reset()`（渲染器启动）之后锁屏稳态的 photoAlpha 会停在 1：
@@ -334,7 +345,7 @@ internal object AliveLiuguang {
             holdAt = 0L
         }
         if (!running) return@synchronized
-        val total = if (entering) OPEN_TOTAL_MS else CLOSE_TOTAL_MS
+        val total = duration
         if (now - startAt >= total) {
             applyEnd(entering)
             // 退出终态可能是桌面（照片 alpha 0），applyEnd 只认 AOD/锁屏
@@ -368,6 +379,7 @@ internal object AliveLiuguang {
         synchronized(lock) {
             if (!running) {
                 // 稳态：从快照拷（绝不读 GL 的 `state`）
+                out.blur = settled.blur
                 out.scale = settled.scale
                 out.rot = settled.rot
                 out.centerY = settled.centerY
@@ -380,44 +392,53 @@ internal object AliveLiuguang {
             }
             val t = elapsed(now).coerceAtLeast(0L)
 
-            // 几何：进 AOD 带 50ms 延迟；出 AOD 立即开始
-            val geomMs = if (entering) OPEN_GEOM_MS else CLOSE_MS
-            val delay = if (entering) OPEN_GEOM_DELAY else 0L
-            val pg = GEOM_CURVE.getInterpolation(
-                ((t - delay).toFloat() / geomMs).coerceIn(0f, 1f),
-            )
-            val toScale = if (entering) SCALE_AOD else SCALE_FULL
-            val toY = if (entering) CENTER_Y_AOD else CENTER_Y_FULL
-            // 内容缩放（官方槽 3）：AOD 1.0 ↔ 锁屏-桌面 aspect/2.35，400ms 缓入缓出
             val pc = CONTENT_CURVE.getInterpolation((t.toFloat() / CONTENT_MS).coerceIn(0f, 1f))
-            val toContent = if (entering) 1f else aspect / SCALE_FULL
-            out.content = fromContent + (toContent - fromContent) * pc
-            // 照片 alpha（官方槽 7）：AOD/锁屏 1 ↔ 桌面 0，同样 400ms 缓入缓出
             out.photoAlpha = fromPhotoAlpha + (toPhotoAlpha - fromPhotoAlpha) * pc
-            // 桌面 → AOD：整段不出现主体（桌面上本来就没有，不想要它「闪出来」）
-            out.subjectAlpha = if (deskEntry) 0f else (1f - out.photoAlpha).coerceIn(0f, 1f)
-            out.scale = fromScale + (toScale - fromScale) * pg
-            out.centerY = fromY + (toY - fromY) * pg
-
-            // 倾角：进 AOD 只用 167ms（很快立起来），出 AOD 跟几何同 450ms
-            val rotMs = if (entering) OPEN_ROT_MS else CLOSE_MS
-            val pr = if (entering) {
-                ROT_OPEN_CURVE.getInterpolation((t.toFloat() / rotMs).coerceIn(0f, 1f))
+            val track = motion
+            if (track != null) {
+                track.sample(out, t, entering, duration, fromScale, fromY, fromContent, fromBlur, fullScale, aspect)
+                val targetAlpha = if (entering) 0f else 1f
+                out.subjectAlpha = if (deskEntry) 0f else fromSubject + (targetAlpha - fromSubject) * pc
             } else {
-                pg
+                // 几何：进 AOD 带 50ms 延迟；出 AOD 立即开始
+                val geomMs = if (entering) OPEN_GEOM_MS else CLOSE_MS
+                val delay = if (entering) OPEN_GEOM_DELAY else 0L
+                val pg = GEOM_CURVE.getInterpolation(
+                    ((t - delay).toFloat() / geomMs).coerceIn(0f, 1f),
+                )
+                val toScale = if (entering) SCALE_AOD else SCALE_FULL
+                val toY = if (entering) CENTER_Y_AOD else CENTER_Y_FULL
+                // 内容缩放（官方槽 3）：AOD 1.0 ↔ 锁屏-桌面 aspect/2.35，400ms 缓入缓出
+                val toContent = if (entering) 1f else aspect / SCALE_FULL
+                out.content = fromContent + (toContent - fromContent) * pc
+                // 照片 alpha（官方槽 7）：AOD/锁屏 1 ↔ 桌面 0，同样 400ms 缓入缓出
+                // 桌面 → AOD：整段不出现主体（桌面上本来就没有，不想要它「闪出来」）
+                out.subjectAlpha = if (deskEntry) 0f else (1f - out.photoAlpha).coerceIn(0f, 1f)
+                out.scale = fromScale + (toScale - fromScale) * pg
+                out.centerY = fromY + (toY - fromY) * pg
+                // 倾角：进 AOD 只用 167ms（很快立起来），出 AOD 跟几何同 450ms
+                val rotMs = if (entering) OPEN_ROT_MS else CLOSE_MS
+                val pr = if (entering) {
+                    ROT_OPEN_CURVE.getInterpolation((t.toFloat() / rotMs).coerceIn(0f, 1f))
+                } else {
+                    pg
+                }
+                val toRot = if (entering) ROT_AOD else 0f
+                out.rot = fromRot + (toRot - fromRot) * pr
             }
-            val toRot = if (entering) ROT_AOD else 0f
-            out.rot = fromRot + (toRot - fromRot) * pr
-
             // 遮罩时间轴：**线性**（官方槽 6 固定 LINEAR，时长 |Δ|/1000）
-            val pm = (t.toFloat() / MASK_MS).coerceIn(0f, 1f)
+            val maskMs = if (motion != null) {
+                val distance = if (entering) fromMicros else AliveMaskFrames.END_MICROS - fromMicros
+                minOf(distance.coerceAtLeast(1L) / 1000f, duration.toFloat())
+            } else MASK_MS.toFloat()
+            val pm = (t.toFloat() / maskMs).coerceIn(0f, 1f)
             val toMicros = if (entering) 0L else AliveMaskFrames.END_MICROS
             out.micros = (fromMicros + (toMicros - fromMicros) * pm).toLong()
 
             out.frame = AliveMaskFrames.indexOf(out.micros)
             if (prefetch) {
                 pfFrame = out.frame
-                pfStep = if (entering) -2 else 2
+                pfStep = if (entering) -AliveMaskFrames.step else AliveMaskFrames.step
             }
         }
         // 预取放在锁外：`AliveMaskFrames` 自己有一把锁，别嵌套
@@ -427,6 +448,7 @@ internal object AliveLiuguang {
 
     /** 把 `state` 抄进 `settled`（`applyEnd` 之后调；调用方必须持锁）。 */
     private fun syncSettled() {
+        settled.blur = state.blur
         settled.scale = state.scale
         settled.rot = state.rot
         settled.centerY = state.centerY

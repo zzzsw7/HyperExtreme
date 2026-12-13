@@ -264,6 +264,9 @@ class MaskUiState(
     /** 「隐藏主页激活卡片」（2026-11-25，默认关；仅模块已激活时生效）。 */
     var hideHomeStatusCard by mutableStateOf(prefs.hideHomeStatusCard)
 
+    var keepHomeDark by mutableStateOf(prefs.keepHomeDark)
+        private set
+
     /** 「主页背景同步应用状态」（2026-11-25，默认开；见 [MaskPrefs.homeBgFollowApp]）。 */
     var homeBgFollowApp by mutableStateOf(prefs.homeBgFollowApp)
 
@@ -421,6 +424,7 @@ class MaskUiState(
             themeMode = ThemeMode.of(prefs.themeMode)
             monetColor = prefs.monetColor
             hideHomeStatusCard = prefs.hideHomeStatusCard
+            keepHomeDark = prefs.keepHomeDark
             homeBgFollowApp = prefs.homeBgFollowApp
             homeBgCustom = prefs.homeBgCustom
             imagePickMode = prefs.imagePickMode
@@ -632,6 +636,11 @@ class MaskUiState(
     fun applyHideHomeStatusCard(value: Boolean) {
         hideHomeStatusCard = value
         prefs.setHideHomeStatusCard(value)
+    }
+
+    fun applyKeepHomeDark(value: Boolean) {
+        keepHomeDark = value
+        prefs.setKeepHomeDark(value)
     }
 
     /** 切换「主页背景同步应用状态」（2026-11-25）。纯界面选项。 */

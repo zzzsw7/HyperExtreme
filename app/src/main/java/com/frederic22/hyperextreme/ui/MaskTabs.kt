@@ -50,6 +50,7 @@ import top.yukonga.miuix.kmp.blur.rememberLayerBackdrop
 import top.yukonga.miuix.kmp.blur.textureBlur
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -101,6 +102,7 @@ import com.frederic22.hyperextreme.R
 import com.frederic22.hyperextreme.data.AodPackageName
 import com.frederic22.hyperextreme.data.MaskRole
 import com.frederic22.hyperextreme.data.HomeBg
+import com.frederic22.hyperextreme.data.AliveCrop
 import com.frederic22.hyperextreme.data.HomeCover
 import com.frederic22.hyperextreme.spatial.SpatialCrop
 import com.frederic22.hyperextreme.data.LogoStore
@@ -214,10 +216,11 @@ internal fun HomeTab(
     // 「显示区域」（2026-11-27）：平面口径，key = `home_bg`。
     //
     // ⚠️ **只对「自定义背景」那张图生效**：这组 `cx/cy/zoom` 是用户在调整页为 `custom.jpg`
-    // 定的；「背景同步应用状态」开着时显示的是**那条链的封面**，同步封面取景已在取图时处理，
-    // 必须铺满居中。以前不判来源 ⇒ 同步封面被按同一组 `cx/cy` 平移（用户 2026-11-27 报的
+    // 定的；「背景同步应用状态」开着时显示的是**那条链的封面**，Alive 封面使用组合自身的取景，
+    // 其余同步封面铺满居中。以前不判来源 ⇒ 同步封面被按同一组 `cx/cy` 平移（用户 2026-11-27 报的
     // 「错位，且方向/幅度与调整页完全一致」）。判据由 [HomeCover.imageSource] 给。
     val cropActive = HomeCover.imageSource == HomeCover.Source.CUSTOM
+    val aliveCrop = HomeCover.aliveCrop
     val homeCrop = remember(state.homeBgCustom, cropActive) {
         if (cropActive) SpatialCrop.read(context, HomeBg.CROP_KEY) else SpatialCrop.DEFAULT
     }
@@ -293,14 +296,17 @@ internal fun HomeTab(
                         val pw = coverW.toFloat()
                         val ph = coverH.toFloat()
                         // zoom 下限 = 1 ⇒ s ≥ base ⇒ 图永远铺满（与预览页同一套公式）
-                        val s = max(size.width / pw, size.height / ph) * homeCrop.zoom
+                        val crop = aliveCrop?.let {
+                            AliveCrop.clamp(it, pw, ph, size.width, size.height)
+                        } ?: homeCrop
+                        val s = max(size.width / pw, size.height / ph) * crop.zoom
                         val dstW = pw * s
                         val dstH = ph * s
                         drawImage(
                             image = img,
                             dstOffset = IntOffset(
-                                (size.width / 2f - homeCrop.cx * dstW).roundToInt(),
-                                (size.height / 2f - homeCrop.cy * dstH).roundToInt(),
+                                (size.width / 2f - crop.cx * dstW).roundToInt(),
+                                (size.height / 2f - crop.cy * dstH).roundToInt(),
                             ),
                             dstSize = IntSize(dstW.roundToInt(), dstH.roundToInt()),
                             filterQuality = FilterQuality.High,
@@ -324,6 +330,7 @@ internal fun HomeTab(
                 height = fadeBandHeight,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .offset(y = 40.dp)
                     .fillMaxWidth(),
             )
         }
@@ -331,9 +338,7 @@ internal fun HomeTab(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                // 与 [TabColumn] 一致（2026-11-25）：120 → 106dp，滚到底/贴底时最后一张卡
-                // 与底栏玻璃顶边留 24dp。
-                .padding(bottom = 106.dp),
+                .padding(bottom = 94.dp),
         ) {
             // 模块激活状态：**永远是第一张**（除非开了「隐藏主页激活卡片」且确实已激活）。
             if (!hideStatusCard) {
@@ -778,7 +783,7 @@ internal fun MaskReplaceDetail(state: MaskUiState, onPick: () -> Unit) {
                             .size(cardW, cardH)
                             .squircleClip(radius)
                             .background(surface)
-                            .squircleStroke({ CARD_STROKE_WIDTH }, { CARD_STROKE }, radius),
+                            .cardStroke(radius),
                     ) {
                         // 换壁纸时**交叉过渡** 0.15s（用户 2026-11-07）：旧图保持不动、新图淡入盖上去。
                         // ⚠️ 这里用裸 `Image` 而不是 [CardImage]：后者自带一次 0.15s 渐显，
@@ -1392,6 +1397,11 @@ internal fun SettingsTab(
                 checked = state.hideHomeStatusCard,
                 onCheckedChange = { state.applyHideHomeStatusCard(it) },
             )
+            SwitchRow(
+                title = "保持深色主题模式",
+                checked = state.keepHomeDark,
+                onCheckedChange = state::applyKeepHomeDark,
+            )
             // 默认**开**、无 summary。开着时壁纸换成正在应用那条链的卡片封面（空间 / 光栅 / Alive）。
             SwitchRow(
                 title = "背景同步应用状态",
@@ -1824,7 +1834,7 @@ internal enum class GlassCardTone {
  *    外层 `squircleClip` 裁轮廓、`textureBlur` 用矩形不再二次裁，模糊层与内容被同一轮廓裁一次。
  *
  * @param backdrop 采样源。关于页传它自己那层
- *   `rememberLayerBackdrop { drawRect(surface); drawContent() }`；主页传铺满壁纸的 `Image` 上的
+ *   `rememberLayerBackdrop(onDrawUnderlay = { drawRect(surface) })`；主页传铺满壁纸的 `Image` 上的
  *   `wallpaper` —— 那张图不透明，所以**不需要**像关于页那样先 `drawRect` 铺底。
  * @param tint 非空 = 在玻璃上再叠一层该色的淡染（状态卡的绿 / 橙 / 红；2026-11-25 用户定
  *   「颜色不用太重，能看出来就行」）。`null` = 不加色。
@@ -1934,10 +1944,7 @@ internal fun AboutTab(
     // 的 shader 在色团之外 `color.a = 0`（透明），裸的 `rememberLayerBackdrop()` 会让 backdrop
     // 留下大片透明区 —— `textureBlur` 采到那里时会闪出一块「半透明矩形」（2026-11-24 用户见过一次）。
     val surfaceColor = MiuixTheme.colorScheme.surface
-    val backdrop = rememberLayerBackdrop {
-        drawRect(surfaceColor)
-        drawContent()
-    }
+    val backdrop = rememberLayerBackdrop(onDrawUnderlay = { drawRect(surfaceColor) })
     val dark = MiuixTheme.colorScheme.surface.luminance() < 0.5f
     // 卡片磨砂走共享实现（2026-11-25 抽取：主页三张卡复用同一份）。
     // 调色层 / 圆角那两个坑都写在 [rememberGlassCardModifier] 的 KDoc 里。

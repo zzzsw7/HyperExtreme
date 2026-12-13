@@ -4,6 +4,7 @@ import androidx.compose.foundation.pager.PagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +46,12 @@ internal class AppPagerState(
     var isNavigating by mutableStateOf(false)
         private set
 
+    val pagePosition: Float
+        get() = pagerState.currentPage + pagerState.currentPageOffsetFraction
+
+    var navigationStartPosition by mutableFloatStateOf(pagerState.currentPage.toFloat())
+        private set
+
     private var navJob: Job? = null
 
     /**
@@ -59,6 +66,7 @@ internal class AppPagerState(
 
         navJob?.cancel()
 
+        navigationStartPosition = pagePosition
         selectedPage = target
         isNavigating = true
 

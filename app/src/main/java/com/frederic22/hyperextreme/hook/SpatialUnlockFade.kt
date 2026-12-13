@@ -126,6 +126,8 @@ internal object SpatialUnlockFade {
             m.isAccessible = true
             module.hook(m).intercept(object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
+                    // 系统接下来会给前景父层加模糊。这里只退主体，不提前切壁纸。
+                    if (AliveRenderer.isRunning()) AliveOverlay.fadeOutOnUnlock()
                     if (enabled()) {
                         logOnce("fade-dismiss", "解锁动画开始 → 前景主体开始淡出")
                         SpatialOverlay.fadeOutOnUnlock()

@@ -1,6 +1,7 @@
 package com.frederic22.hyperextreme.hook
 
 import android.content.res.AssetManager
+import com.frederic22.hyperextreme.data.AliveStore
 import java.io.DataInputStream
 import java.nio.ByteBuffer
 import java.util.zip.InflaterInputStream
@@ -36,21 +37,39 @@ import java.util.zip.Inflater
  */
 internal object AliveMaskFrames {
 
-    const val SIZE = 720
-    const val FRAMES = 61
+    val SIZE get() = sequence.size
+    enum class Sequence(
+        val dir: String, val frames: Int, val endUs: Long, val fps: Int, val step: Int,
+        val motion: AliveMaskMotion? = null, val size: Int = 720, val gray: Boolean = false,
+    ) {
+        PAPER("alive/masks/leave_light", 61, 483_667L, 120, 2),
+        MOON("alive/masks/xingyue", 32, 516_667L, 60, 1, AliveMaskMotion.MOON),
+        // 轻启在 616667µs 切到独立的铺满帧，前面为 0..37 帧。
+        DOOR("alive/masks/qingqi", 39, 616_667L, 60, 1, AliveMaskMotion.DOOR, gray = true),
+        MOUNTAIN("alive/masks/shanmai", 43, 716_667L, 60, 1, AliveMaskMotion.MOUNTAIN, 1080, true),
+        GALAXY("alive/masks/yinhe", 56, 916_667L, 60, 1, AliveMaskMotion.GALAXY, 1080, true);
 
-    /** 官方 `endMicros`（`PhotoStyle(1,...)` 的第 6 个参数）。 */
-    const val END_MICROS = 483_667L
+        val bytes = size * size * (if (gray) 1 else 3)
+        val suffix = if (gray) ".grayz" else ".rgbz"
 
-    /** 官方 `fps`，时间轴 120fps。 */
-    const val FPS = 120
+        companion object {
+            fun forStyle(style: Int) = when (style) {
+                AliveStore.STYLE_XINGYUE -> MOON
+                AliveStore.STYLE_QINGQI -> DOOR
+                AliveStore.STYLE_SHANMAI -> MOUNTAIN
+                AliveStore.STYLE_YINHE -> GALAXY
+                else -> PAPER
+            }
+        }
+    }
 
-    /** 量化步长：只播偶数帧（见类注释）。 */
-    private const val STEP = 2
-
-    private const val DIR = "alive/masks/leave_light"
+    @Volatile var sequence = Sequence.PAPER
+        private set
+    val FRAMES get() = sequence.frames
+    val END_MICROS get() = sequence.endUs
+    val step get() = sequence.step
+    private var generation = 0
     private const val CACHE_MAX = 12
-    private const val BYTES = SIZE * SIZE * 3
 
     private var assets: AssetManager? = null
 
@@ -120,19 +139,26 @@ internal object AliveMaskFrames {
      * 它的 assets 里没有我们的素材。模块 APK 的 assets 只能靠 `AssetManager#addAssetPath`
      * 挂进来（LSPosed 把我们的类加载进宿主进程，但资源还是各自 APK 的）。
      */
-    fun attach(am: AssetManager?) {
-        assets = am
+    fun attach(am: AssetManager?, selected: Sequence) {
+        detach()
+        synchronized(lock) {
+            sequence = selected
+            pinned[1] = selected.frames - 1
+            assets = am
+        }
     }
 
     fun detach() {
         synchronized(lock) {
+            generation++
+            assets = null
+            inUse = null
             cache.clear()
             pool.clear()
             pending.clear()
             grayCache.clear()
         }
         scratch = null
-        assets = null
     }
 
     /** 灰度缩略图边长（720 / 2）：给主体层做**逐帧同源**的 alpha 与裁切。 */
@@ -181,15 +207,22 @@ internal object AliveMaskFrames {
      * GL 线程只在极端兜底时才会走到这里 —— 那是 v1.22.74 卡顿的根源（每帧 3 次绝对读 ×
      * 129 600 像素全在 GL 线程，转场 31 帧又几乎每帧 miss）。
      */
-    private fun buildGray(buf: ByteBuffer): GrayFrame {
-        val step = SIZE / GT
+    private fun buildGray(buf: ByteBuffer, selected: Sequence = sequence): GrayFrame {
+        val step = selected.size / GT
+        if (selected.gray) {
+            val gray = IntArray(GT * GT) { i ->
+                val v = buf.get(((i / GT) * selected.size + i % GT) * step).toInt() and 255
+                0xff000000.toInt() or (v * 0x010101)
+            }
+            return GrayFrame(gray, floatArrayOf(0f, 0f))
+        }
         val out = IntArray(GT * GT)
         // 顺带把 G（内容）/ R（衬纸）的 bbox 量出来（同一次遍历，零额外成本）——
         // 纸背采样要减掉两者的中心差，否则坐标越界会被 clamp 压成竖带。
         var gx0 = GT; var gx1 = -1; var gy0 = GT; var gy1 = -1
         var rx0 = GT; var rx1 = -1; var ry0 = GT; var ry1 = -1
         for (y in 0 until GT) {
-            var si = (y * step) * SIZE * 3 + 1
+            var si = (y * step) * selected.size * 3 + 1
             var di = y * GT
             for (x in 0 until GT) {
                 val v = buf.get(si).toInt() and 0xFF
@@ -240,8 +273,8 @@ internal object AliveMaskFrames {
     fun indexOf(micros: Long): Int {
         if (micros <= 0L) return 0
         if (micros >= END_MICROS) return FRAMES - 1
-        val i = Math.round(micros * FPS / 1_000_000f)
-        return (i / STEP) * STEP
+        val i = Math.round(micros * sequence.fps / 1_000_000f)
+        return ((i / step) * step).coerceAtMost(FRAMES - 1)
     }
 
     /**
@@ -265,11 +298,11 @@ internal object AliveMaskFrames {
         var maxY = -1
         var y = 0
         while (y < SIZE) {
-            val row = y * SIZE * 3
+            val row = y * SIZE
             var x = 0
             while (x < SIZE) {
                 // G 通道（+1）= 相片内容 alpha
-                if ((buf.get(row + x * 3 + 1).toInt() and 0xFF) > 8) {
+                if ((buf.get(if (sequence.gray) row + x else (row + x) * 3 + 1).toInt() and 0xFF) > 8) {
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
@@ -319,19 +352,27 @@ internal object AliveMaskFrames {
      * 否则 worker 队列里排的全是反方向用不上的帧（v1.22.56 就是这么丢掉整个相卡的）。
      */
     fun prefetch(from: Int, count: Int = 3, step: Int = 1) {
-        val a = assets ?: return
+        val a: AssetManager
+        val token: Int
+        val selected: Sequence
+        synchronized(lock) {
+            a = assets ?: return
+            token = generation
+            selected = sequence
+        }
         if (count <= 0 || step == 0) return
         for (k in 0 until count) {
             val i = (from + k * step).coerceIn(0, FRAMES - 1)
-            val need = synchronized(lock) { !cache.containsKey(i) && pending.add(i) }
+            val need = synchronized(lock) { token == generation && !cache.containsKey(i) && pending.add(i) }
             if (!need) continue
             worker.execute {
-                val buf = runCatching { decode(a, i) }.getOrNull()
+                val buf = runCatching { decode(a, i, selected) }.getOrNull()
                 // **在解码线程顺手把灰度 + bbox 算好**（2026-11-10 修卡顿）：
                 // 这段原来是 GL 线程懒生成的，转场时每帧要 3 × 129 600 次绝对读、约 1.5ms，
                 // 加上 `grayCache` 只有 12 帧、31 帧的转场几乎每帧 miss ⇒ 直接吃掉帧预算。
-                val gf = if (buf != null) runCatching { buildGray(buf) }.getOrNull() else null
+                val gf = if (buf != null) runCatching { buildGray(buf, selected) }.getOrNull() else null
                 synchronized(lock) {
+                    if (token != generation) return@execute
                     pending.remove(i)
                     if (buf != null) {
                         putLocked(i, buf)
@@ -354,11 +395,12 @@ internal object AliveMaskFrames {
     }
 
     /** 浮页使用与 GL 同一帧遮罩及纸背取景偏移。 */
-    fun steadyPreview(a: AssetManager): Pair<IntArray, FloatArray> {
-        val rgb = ByteArray(BYTES)
-        DataInputStream(InflaterInputStream(a.open("$DIR/000.rgbz"))).use { it.readFully(rgb) }
-        val rearOff = buildGray(ByteBuffer.wrap(rgb)).rearOff
-        val packed = IntArray(SIZE * SIZE) { i ->
+    fun steadyPreview(a: AssetManager, selected: Sequence): Pair<IntArray, FloatArray> {
+        val rgb = ByteArray(selected.bytes)
+        DataInputStream(InflaterInputStream(a.open("${selected.dir}/000" + selected.suffix))).use { it.readFully(rgb) }
+        val rearOff = buildGray(ByteBuffer.wrap(rgb), selected).rearOff
+        val packed = IntArray(selected.size * selected.size) { i ->
+            if (selected.gray) return@IntArray (rgb[i].toInt() and 255) shl 8
             val p = i * 3
             ((rgb[p].toInt() and 255) shl 16) or
                 ((rgb[p + 1].toInt() and 255) shl 8) or (rgb[p + 2].toInt() and 255)
@@ -366,16 +408,17 @@ internal object AliveMaskFrames {
         return packed to rearOff
     }
 
-    private fun decode(a: AssetManager, index: Int): ByteBuffer {
-        val name = "$DIR/" + index.toString().padStart(3, '0') + ".rgbz"
+    private fun decode(a: AssetManager, index: Int, selected: Sequence = sequence): ByteBuffer {
+        val name = "${selected.dir}/" + index.toString().padStart(3, '0') + selected.suffix
         val comp = a.open(name, AssetManager.ACCESS_STREAMING).use { it.readBytes() }
-        val out = scratch ?: ByteArray(BYTES).also { scratch = it }
+        val bytes = selected.bytes
+        val out = scratch?.takeIf { it.size == bytes } ?: ByteArray(bytes).also { scratch = it }
         val inflater = Inflater()
         try {
             inflater.setInput(comp)
             var off = 0
-            while (off < BYTES && !inflater.finished()) {
-                val n = inflater.inflate(out, off, BYTES - off)
+            while (off < bytes && !inflater.finished()) {
+                val n = inflater.inflate(out, off, bytes - off)
                 if (n == 0) {
                     if (inflater.needsInput() || inflater.needsDictionary()) break
                 }
@@ -385,7 +428,7 @@ internal object AliveMaskFrames {
             inflater.end()
         }
         // DirectByteBuffer：`glTexSubImage2D` 直接吃它，不用再拷一次
-        val buf = synchronized(lock) { pool.removeLastOrNull() } ?: ByteBuffer.allocateDirect(BYTES)
+        val buf = synchronized(lock) { pool.removeLastOrNull()?.takeIf { it.capacity() == bytes } } ?: ByteBuffer.allocateDirect(bytes)
         buf.clear()
         buf.order(ByteOrder.nativeOrder())
         buf.put(out)

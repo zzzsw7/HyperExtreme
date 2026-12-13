@@ -7,6 +7,8 @@ import android.graphics.BitmapShader
 import android.graphics.Matrix
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.RenderEffect
+import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.net.Uri
@@ -57,8 +59,8 @@ internal object AliveOverlay {
     private const val ID_DEDUCTED = "deducted_image_view"
     private const val SYSTEMUI_PKG = "com.android.systemui"
 
-    /** 解锁淡出时长（用户 2026-11-08：0.1s）。 */
-    private const val UNLOCK_FADE_MS = 100L
+    /** 解锁淡出时长，与空间壁纸的主体退场一致。 */
+    private const val UNLOCK_FADE_MS = 40L
 
     /**
      * 与 `AliveGlCore.LENS_FRAG` 同源的几何（去掉饱和度 / 装饰 / 压暗，圆外改透明）。
@@ -98,7 +100,7 @@ uniform float uPaperContent;
  *
  * 以前是写 `v.alpha`，但那会被 `resetAlpha()`（ACTION_SCREEN_ON）抬回 1，
  * 而 AOD 稳态已经停笔、没有下一帧来纠正 ⇒ 主体就那么亮着。
- * 写进 shader 之后 `photoAlpha = 1` 恒等于透明，`v.alpha` 只留给解锁的 0.1s 淡出。
+ * 写进 shader 之后 `photoAlpha = 1` 恒等于透明，`v.alpha` 只留给解锁淡出。
  */
 uniform float uSubjectAlpha;
 /**
@@ -214,7 +216,7 @@ half4 main(float2 fragCoord) {
         }
         // 内容取景（官方 `u_contentMatrix`）：与背景 `cuv` 同一个公式
         float2 cuv = 0.5 + (cq - 0.5) * float2(uAspect / uPaperContent, 1.0 / uPaperContent);
-        half4 colP = uPhoto.eval(clamp(cuv, 0.002, 0.998) * uViewSize);
+        half4 colP = sampleBlur(clamp(cuv, 0.002, 0.998) * uViewSize);
         // ⚠️ **必须连 RGB 一起乘**（2026-11-10）：AGSL 的 `eval()` 返回的是**预乘**颜色，
         //    只把 alpha 压小、RGB 不变 ⇒ 合成时按 1/alpha 反预乘，画面会**越淡越亮**
         //    （真机：「锁屏到 AOD 主体层越来越亮」）。
@@ -572,7 +574,7 @@ half4 main(float2 fragCoord) {
             val v = view ?: return@post
             v.enterPaperMode()
             // ⚠️ **内容 alpha 已经在 shader 里了**（`uSubjectAlpha`），`v.alpha` 只归
-            //    解锁那 0.1s 淡出所有。所以这里必须把它抬回 1 —— 否则
+            //    解锁淡出所有。所以这里必须把它抬回 1 —— 否则
             //    ① 从启航切过来时还留着上一轮的 0（AOD 里主体是透明的）；
             //    ② 解锁淡出之后 `fading` 清掉、却没人把 alpha 抬回来 ⇒ 锁屏看不见人。
             if (!fading) {
@@ -594,22 +596,26 @@ half4 main(float2 fragCoord) {
         fading = false
     }
 
-    /** 解锁退场：主体层 0.1s 淡出（用户 2026-11-08 指定）。 */
+    /** 与系统 dismiss 同帧启动，避免主体在父层加模糊后仍滞留。 */
     fun fadeOutOnUnlock() {
+        if (Looper.myLooper() == Looper.getMainLooper()) fadeOnMain()
+        else mainHandler.post { fadeOnMain() }
+    }
+
+    private fun fadeOnMain() {
         val v = view ?: return
+        if (fading) return
+        fading = true
         curAlpha = 0f
-        mainHandler.post {
-            if (fading) return@post
-            fading = true
-            v.animate().cancel()
-            v.animate()
-                .alpha(0f)
-                .setDuration(UNLOCK_FADE_MS)
-                .withEndAction {
-                    if (v.alpha <= 0.004f) v.visibility = View.INVISIBLE
-                }
-                .start()
-        }
+        v.animate().cancel()
+        v.animate()
+            .alpha(0f)
+            .setDuration(UNLOCK_FADE_MS)
+            .setInterpolator(android.view.animation.DecelerateInterpolator())
+            .withEndAction {
+                if (fading && v.alpha <= 0.004f) v.visibility = View.INVISIBLE
+            }
+            .start()
     }
 
     /** 回锁屏 / 重新亮屏：复位到「不透明」。几何由 View 在 `onDraw` 里现取。 */
@@ -659,6 +665,27 @@ half4 main(float2 fragCoord) {
         private var shader: RuntimeShader? = null
         private var shaderFailed = false
         private var bitmapShader: BitmapShader? = null
+        private var blurNode: RenderNode? = null
+
+        // 对齐 aod_pass：先模糊屏幕尺寸的照片，再做取景、遮罩和透明度。
+        // 100px 的模糊不能用球体着色器的稀疏采样，否则会出现多份主体轮廓。
+        private fun drawBlurredSubject(canvas: Canvas, photo: BitmapShader, s: RuntimeShader, sigma: Float) {
+            val node = blurNode ?: RenderNode("AliveSubjectBlur").also { blurNode = it }
+            node.setPosition(0, 0, width, height)
+            val input = node.beginRecording()
+            try {
+                paint.shader = photo
+                input.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+            } finally {
+                node.endRecording()
+            }
+            // HWUI Blur::convertSigmaToRadius，GL 侧动画值直接表示 σ。
+            val radius = (sigma - 0.5f) / 0.57735f
+            val blur = RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP)
+            val mask = RenderEffect.createRuntimeShaderEffect(s, "uPhoto")
+            node.setRenderEffect(RenderEffect.createChainEffect(mask, blur))
+            canvas.drawRenderNode(node)
+        }
 
         /** 内容遮罩（mask 的 G 通道），见 [ensureMask]。 */
         private var maskBmp: Bitmap? = null
@@ -773,6 +800,8 @@ half4 main(float2 fragCoord) {
             pPaperMode = 1f
         }
 
+        private var lastSequence: AliveMaskFrames.Sequence? = null
+
         /**
          * 换一帧内容遮罩（主线程）。
          *
@@ -780,8 +809,8 @@ half4 main(float2 fragCoord) {
          * 老 shader 在 HWUI 里会缓存上一次的纹理，不重建就永远是第一帧的形状。
          */
         fun ensureMask(frame: Int) {
-            // 帧号量化到偶数帧 ⇒ 每两帧才真的换一次；同一帧重复 setPixels 是白写 129 600 个像素
-            if (frame == lastMaskFrame) return
+            // 留光每两帧换一次，星月逐帧切换；同一帧重复 setPixels 是白写 129 600 个像素
+            if (frame == lastMaskFrame && lastSequence == AliveMaskFrames.sequence) return
             val gf = AliveMaskFrames.peekGray(frame) ?: return
             val size = AliveMaskFrames.GT
             val gray = gf.gray
@@ -794,6 +823,7 @@ half4 main(float2 fragCoord) {
             maskShader = BitmapShader(bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
             maskSize = size
             lastMaskFrame = frame
+            lastSequence = AliveMaskFrames.sequence
             if (!maskLogged) {
                 maskLogged = true
                 // 中心像素 = 相片内容区（应该接近 255）；角上应该是 0。
@@ -865,6 +895,7 @@ half4 main(float2 fragCoord) {
                     pPaperRot = Math.toRadians(st.rot.toDouble()).toFloat()
                     pPaperCy = st.centerY
                     pPaperContent = st.content
+                    pBlur = st.blur
                     // `subjectAlpha` 是轨道算好的（= 1 - photoAlpha，但「桌面→AOD」整段是 0）
                     subjectAlphaUniform = st.subjectAlpha.coerceIn(0f, 1f)
                     ensureMask(st.frame)
@@ -909,7 +940,14 @@ half4 main(float2 fragCoord) {
                 s.setFloatUniform("uLensScale", pScale)
                 s.setFloatUniform("uDistortion", pDistortion)
                 s.setFloatUniform("uZoom", pZoom)
-                s.setFloatUniform("uBlurPx", pBlur)
+                val largeBlurStyle = pPaperMode > 0.5f &&
+                    when (AliveMaskFrames.sequence.motion) {
+                        AliveMaskMotion.DOOR, AliveMaskMotion.MOUNTAIN, AliveMaskMotion.GALAXY -> true
+                        else -> false
+                    }
+                val preBlur = largeBlurStyle && pBlur >= 2f && canvas.isHardwareAccelerated
+                // 与 GL 一样，σ < 2 时直接取原图。预模糊后也不再二次采样。
+                s.setFloatUniform("uBlurPx", if (preBlur || (largeBlurStyle && pBlur < 2f)) 0f else pBlur)
                 s.setFloatUniform("uDecorAlpha", pDecor)
                 // 留光（相纸）参数：即使走球分支也设一遍 —— AGSL 的 uniform 必须有值
                 s.setFloatUniform("uPaperMode", pPaperMode)
@@ -924,6 +962,19 @@ half4 main(float2 fragCoord) {
                     s.setFloatUniform("uMaskSize", maskSize.toFloat())
                 }
                 pMatrix?.let { s.setFloatUniform("uTexMatrix", it) }
+                if (preBlur && subjectAlphaUniform > 0.002f) {
+                    runCatching { drawBlurredSubject(canvas, bs, s, pBlur) }
+                        .onSuccess { return }
+                        .onFailure {
+                            if (logOnceLocal("subjectBlur")) HookRuntime.log("ALIVE 主体预模糊失败：$it")
+                            s.setFloatUniform("uBlurPx", pBlur)
+                        }
+                }
+                blurNode?.let {
+                    it.setRenderEffect(null)
+                    it.discardDisplayList()
+                    blurNode = null
+                }
                 paint.shader = s
                 canvas.drawRect(0f, 0f, w, h, paint)
             }.onFailure {

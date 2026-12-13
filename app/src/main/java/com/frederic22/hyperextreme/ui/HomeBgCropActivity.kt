@@ -258,7 +258,7 @@ private fun HomeBgCropScreen(
         label = "aliveDesktopBlur",
     )
     val cardBackdrop = if (desktop && isRuntimeShaderSupported()) {
-        rememberLayerBackdrop { drawContent() }
+        rememberLayerBackdrop()
     } else {
         null
     }
@@ -267,7 +267,7 @@ private fun HomeBgCropScreen(
     // 把它录进去也不会「自己采样自己」（2026-11-27 那次 `prepareTreeImpl` 递归的前提
     // 是圆钮**使用**了这个 backdrop，现在不用了）。
     val pageBackdrop: LayerBackdrop? = if (isRuntimeShaderSupported()) {
-        rememberLayerBackdrop { drawContent() }
+        rememberLayerBackdrop()
     } else {
         null
     }

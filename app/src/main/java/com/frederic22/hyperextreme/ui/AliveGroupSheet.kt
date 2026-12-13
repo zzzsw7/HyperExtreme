@@ -1,6 +1,9 @@
 package com.frederic22.hyperextreme.ui
 
 import android.net.Uri
+import android.util.Size
+import androidx.activity.compose.BackHandler
+import com.frederic22.hyperextreme.data.CoverBitmap
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,6 +16,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,17 +72,17 @@ import com.frederic22.hyperextreme.ui.nav.NavBarBottomGap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.DropdownArrowEndAction
 import top.yukonga.miuix.kmp.basic.IconButton
 import top.yukonga.miuix.kmp.basic.Switch
 import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.squircle.squircleClip
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.glass.GlassBottomSheet
+import top.yukonga.miuix.kmp.glass.GlassDialogButton
+import top.yukonga.miuix.kmp.glass.GlassDialogButtonRole
 
 /** 槽位尺寸 = 卡片流中间态卡片的 80%（与光栅浮页 `SLOT_SCALE` 同一个值）。 */
 private const val ALIVE_SLOT_SCALE = 0.8f
@@ -85,8 +90,8 @@ private const val ALIVE_SLOT_SCALE = 0.8f
 /** 槽位间距（与光栅浮页 `SLOT_GAP` 逐值一致）。 */
 private val ALIVE_SLOT_GAP = 12.dp
 
-/** 息屏样式的下拉选项（下标即 [AliveStore.STYLE_QIHANG] / [AliveStore.STYLE_LIUGUANG]）。 */
-private val ALIVE_STYLE_LABELS = listOf("启航", "留光")
+/** 息屏样式的下拉选项（下标对应 AliveStore 的样式 ID）。 */
+internal val ALIVE_STYLE_LABELS = listOf("启航", "留光", "星月", "轻启", "山脉", "银河")
 
 /** 「参数调整卡」的圆角（miuix 功能卡标准 16dp；图片槽位另有自己的口径，见 [AliveSlot]）。 */
 private val ALIVE_CARD_RADIUS = 16.dp
@@ -156,6 +161,8 @@ internal fun AliveGroupSheet(
      * 仍然加一层守卫，避免草稿被回滚两次。
      */
     var closed by remember { mutableStateOf(false) }
+    var checking by remember { mutableStateOf(false) }
+    var showDiscard by remember { mutableStateOf(false) }
 
     LaunchedEffect(show, group?.id) {
         if (!show) return@LaunchedEffect
@@ -165,10 +172,16 @@ internal fun AliveGroupSheet(
         working = g
         runningTask = null
         closed = false
+        checking = false
+        showDiscard = false
     }
 
     // 各槽按源图及取景各自缓存，修改桌面不会重解锁屏和 AOD。
     val screen = remember(ctx) { AliveCrop.screenSize(ctx) }
+    val density = LocalDensity.current
+    val slotW = with(density) { (screen.width * CARD_WIDTH_RATIO * ALIVE_SLOT_SCALE).toDp() }
+    val slotH = slotW * (screen.height.toFloat() / screen.width)
+    val output = with(density) { Size(slotW.roundToPx(), slotH.roundToPx()) }
     val blurRadius = remember(ctx) { AliveDesktopBlur.maxRadiusPx(ctx) }
     var lockKeyCached by remember { mutableStateOf<Pair<File, SpatialCrop.Crop>?>(null) }
     var deskKeyCached by remember { mutableStateOf<Triple<File, SpatialCrop.Crop, Int>?>(null) }
@@ -189,7 +202,7 @@ internal fun AliveGroupSheet(
         val aodKey = g.aod?.absolutePath
         if (lockKey != lockKeyCached) {
             lockBmp = withContext(Dispatchers.IO) {
-                lockKey?.let { (file, crop) -> AliveStore.decodeCropped(file, crop, screen, 480) }
+                lockKey?.let { (file, crop) -> CoverBitmap.decode(file, output, aliveCrop = crop) }
             }
             lockKeyCached = lockKey
         }
@@ -199,7 +212,14 @@ internal fun AliveGroupSheet(
                 deskKey == null -> null
                 deskKey.third == 0 && (deskKey.first to deskKey.second) == lockKey -> lockBmp
                 else -> withContext(Dispatchers.IO) {
-                    AliveStore.decodeCropped(deskKey.first, deskKey.second, screen, 480, deskKey.third)
+                    val frame = CoverBitmap.decode(deskKey.first, output, aliveCrop = deskKey.second)
+                    if (frame == null || deskKey.third == 0) frame else {
+                        val blurred = AliveDesktopBlur.render(
+                            frame, SpatialCrop.DEFAULT, screen, output.width, deskKey.third,
+                        )
+                        if (frame !== blurred) frame.recycle()
+                        blurred
+                    }
                 }
             }
             deskFadeMs = if (old != null && deskKey != null &&
@@ -232,7 +252,7 @@ internal fun AliveGroupSheet(
      * 重算 AOD 预览（只进草稿）。
      *
      * 源图看 [AliveItem.effectiveAodSrc]（「AOD 与锁屏一致」= 锁屏图，否则 = AOD 自己的图）；
-     * 算法看 [AliveItem.style]：启航画圆球、留光画相片。
+     * 算法看 [AliveItem.style]：启航画圆球，其余样式使用各自的遮罩。
      * 源为空（留光 + 关一致 + 还没选图）时把预览清掉，卡片回到「新建」态。
      */
     suspend fun regenerateAod(item: AliveItem): Boolean {
@@ -248,8 +268,8 @@ internal fun AliveGroupSheet(
             val preview = withContext(Dispatchers.IO) {
                 val src = AliveStore.decode(srcFile, 1080) ?: return@withContext null
                 try {
-                    if (item.style == AliveStore.STYLE_LIUGUANG) {
-                        AlivePreview.renderLiuguang(ctx.assets, src, screen, crop)
+                    if (item.style in AliveStore.STYLE_LIUGUANG..AliveStore.STYLE_YINHE) {
+                        AlivePreview.renderMask(ctx.assets, src, screen, crop, item.style)
                     } else {
                         AlivePreview.render(src, screen, crop)
                     }
@@ -304,8 +324,12 @@ internal fun AliveGroupSheet(
         val d = draft ?: return
         haptic()
         scope.launch {
-            val next = withContext(Dispatchers.IO) { d.clearSlot(slot) }
-            working = next
+            importing = true
+            try {
+                working = withContext(Dispatchers.IO) { d.clearSlot(slot) }
+            } finally {
+                importing = false
+            }
         }
     }
 
@@ -447,8 +471,13 @@ internal fun AliveGroupSheet(
      * 用户 2026-11-09：「alive 壁纸控件更改过，即便点左上角关闭也会被存储，
      * 应该像光栅一样更改要点击右上角确认才生效」。
      */
+    val busy = generating || importing || maskBusy || runningTask != null || checking
+    val pendingEdits = working?.let { item ->
+        group != null && item.copy(aod = group.aod, aodVer = group.aodVer) != group
+    } == true
+
     fun close() {
-        if (closed || generating) return
+        if (closed) return
         closed = true
         val d = draft
         val g = working
@@ -474,8 +503,24 @@ internal fun AliveGroupSheet(
      * 文案统一成「AOD/锁屏/桌面还没有选择图片」，缺几项报几项（顺序 AOD → 锁屏 → 桌面）。
      * 原来那两条「锁屏和桌面都要选图」「至少给锁屏选一张图」已删 —— 它们说不出到底缺哪张。
      */
+    fun requestClose() {
+        if (closed || !show || busy || showDiscard || pendingMask != null) return
+        val d = draft ?: return
+        if (!pendingEdits) {
+            close()
+            return
+        }
+        checking = true
+        scope.launch {
+            val changed = withContext(Dispatchers.IO) { d.hasChanges() }
+            if (draft !== d || closed) return@launch
+            checking = false
+            if (changed) showDiscard = true else close()
+        }
+    }
+
     fun finish() {
-        if (generating || importing || maskBusy || runningTask != null) return
+        if (closed || busy || showDiscard) return
         val g = working
         if (g != null) {
             val missing = buildList {
@@ -493,6 +538,7 @@ internal fun AliveGroupSheet(
             "finish: isNew=$isNew id=${g?.id} style=${g?.style} lock=${g?.lock?.name} " +
                 "desk=${g?.desktop?.name} isEmpty=${g?.isEmpty} followLock=${g?.followLock}",
         )
+        closed = true
         draft?.commit()
         // 新建的组排到第一个（与光栅 `RasterGroupSheet.finish` **完全同位置、同条件**）：
         // 顺序持久化在 `aliveGroupOrder`，页面 onDismiss 的 reload 会按它重排。
@@ -508,7 +554,10 @@ internal fun AliveGroupSheet(
     // ⚠️ 它是 overlay（`renderInRootScaffold = true`），必须活在 Scaffold 子树内
     //（本函数由 AliveWallpaperPage 在页面 content 里调）；采样层见 [LocalPageBackdrop]。
     GlassBottomSheet(
-        onDismissRequest = { close() },
+        onDismissRequest = { requestClose() },
+        modifier = groupSheetHandleBlocker(),
+        allowDismiss = !busy && !showDiscard,
+        enableNestedScroll = false,
         show = show,
         backdrop = LocalPageBackdrop.current,
         title = if (isNew) "新建Alive壁纸组合" else "编辑Alive壁纸组合",
@@ -517,7 +566,7 @@ internal fun AliveGroupSheet(
         // 并砍到 12dp ⇒ 卡片流贴边。写死旧值，不跟上游默认。
         insideMargin = DpSize(24.dp, 0.dp),
         startAction = {
-            IconButton(onClick = { haptic(); close() }) {
+            IconButton(onClick = { haptic(); requestClose() }) {
                 AliveSheetIcon(AliveIconKind.Close, "关闭")
             }
         },
@@ -532,7 +581,10 @@ internal fun AliveGroupSheet(
         // 这里继续吃 `innerPadding`：当前是空操作，但切回 `progressiveBlur = true`（覆盖式，
         // top = 实测 header 高度）时不用再补 —— 那时不吃就会顶到标题栏下面（rc01~rc02 的老坑）。
         val g = working
-        val idle = runningTask == null && !importing && !generating && !maskBusy
+        BackHandler(enabled = show && pendingEdits && !showDiscard && pendingMask == null) {
+            requestClose()
+        }
+        val idle = !busy && !showDiscard
         val hasSubject = g?.lockSubject != null
         val hasLock = g?.lock != null
 
@@ -544,11 +596,6 @@ internal fun AliveGroupSheet(
                 .padding(bottom = NavBarBottomGap),
         ) {
             // ── 三张卡 ──（尺寸 / 间距与光栅浮页的槽位逐值一致：0.45×0.8 屏宽、12dp 间距）
-            val density = LocalDensity.current
-            val slotW: Dp = with(density) { (screen.width * CARD_WIDTH_RATIO * ALIVE_SLOT_SCALE).toDp() }
-            val slotH: Dp = with(density) {
-                (slotW.value * screen.height / screen.width).dp
-            }
             // ⚠️ 徽标探出量必须留成 **Row 自己的 padding**（照光栅 `RasterGroupSheet` 的注释）：
             //    写在 `horizontalScroll` 外面只是把**视口**缩小，内容照样贴边、徽标照样被裁；
             //    `end` 还要额外加 badgePad，否则滚到底时末卡右半个钮会被裁掉。
@@ -687,6 +734,11 @@ internal fun AliveGroupSheet(
                 }
             }
 
+            GroupDiscardDialog(showDiscard, onCancel = { showDiscard = false }) {
+                showDiscard = false
+                close()
+            }
+
             // ── 选项 ──
             //
             // 三行**共用一个看不见的卡片**（2026-11-09 用户要求）：
@@ -768,7 +820,7 @@ internal fun AliveGroupSheet(
                             )
                         }
                         Switch(
-                            checked = g?.aodFollowLock != false,
+                            checked = g?.aodUsesLock != false,
                             onCheckedChange = { on ->
                                 haptic()
                                 val d = draft ?: return@Switch
@@ -844,13 +896,7 @@ internal fun AliveGroupSheet(
             }
 
             // ── 遮罩 / 主体 ──
-            TextButton(
-                text = when {
-                    maskBusy -> "处理中…"
-                    // 遮罩导入后合成的是**主体**（lockSubject），所以按它判「更换」
-                    g?.lockSubject != null -> "更换锁屏的遮罩或主体"
-                    else -> "导入锁屏的遮罩或主体"
-                },
+            GlassDialogButton(
                 onClick = {
                     haptic()
                     maskPicker.launch(
@@ -861,8 +907,18 @@ internal fun AliveGroupSheet(
                     .fillMaxWidth()
                     .padding(top = 12.dp),
                 enabled = idle && hasLock,
-                colors = ButtonDefaults.textButtonColorsPrimary(),
-            )
+                role = GlassDialogButtonRole.Primary,
+            ) {
+                Text(
+                    text = when {
+                        maskBusy -> "处理中…"
+                        // 导入遮罩后产出锁屏主体，以 lockSubject 判断是否更换。
+                        g?.lockSubject != null -> "更换锁屏的遮罩或主体"
+                        else -> "导入锁屏的遮罩或主体"
+                    },
+                    style = MiuixTheme.textStyles.button,
+                )
+            }
         }
 
     }
@@ -923,7 +979,7 @@ private fun AliveStyleRow(
     ) {
         val dismissState = LocalDismissState.current
         val primary = MiuixTheme.colorScheme.primary
-        Column(Modifier.fillMaxWidth()) {
+        Column(Modifier.fillMaxWidth().heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
             options.forEachIndexed { index, label ->
                 val selected = index == selectedIndex
                 Row(
@@ -944,10 +1000,13 @@ private fun AliveStyleRow(
                     // 左边的默认预览图（512×512，圆角在这里裁）
                     Image(
                         painter = painterResource(
-                            if (index == AliveStore.STYLE_LIUGUANG) {
-                                R.drawable.alive_style_liuguang
-                            } else {
-                                R.drawable.alive_style_qihang
+                            when (index) {
+                                AliveStore.STYLE_LIUGUANG -> R.drawable.alive_style_liuguang
+                                AliveStore.STYLE_XINGYUE -> R.drawable.alive_style_xingyue
+                                AliveStore.STYLE_QINGQI -> R.drawable.alive_style_qingqi
+                                AliveStore.STYLE_SHANMAI -> R.drawable.alive_style_shanmai
+                                AliveStore.STYLE_YINHE -> R.drawable.alive_style_yinhe
+                                else -> R.drawable.alive_style_qihang
                             },
                         ),
                         contentDescription = label,
@@ -1047,9 +1106,7 @@ private fun AliveSlot(
                     //    有图才需要描边把边界从那块底色上勾出来。
                     .then(
                         if (bitmap != null) {
-                            Modifier.squircleStroke(
-                                { CARD_STROKE_WIDTH }, { CARD_STROKE }, slotRadius,
-                            )
+                            Modifier.cardStroke(slotRadius)
                         } else {
                             Modifier
                         },
@@ -1072,8 +1129,7 @@ private fun AliveSlot(
                             radius = slotRadius,
                             modifier = Modifier,
                             surface = rememberGlassCardSurface(),
-                            // 玻璃浮页里的新建卡才加边（见 NEW_CARD_STROKE 的说明）。
-                            stroke = NEW_CARD_STROKE,
+                            stroke = newCardStrokeColor(),
                             enabled = enabled,
                             // 不可点（AOD 跟随锁屏 / 桌面跟着锁屏）时把加号淡出
                             hideAddWhenDisabled = true,
@@ -1138,7 +1194,7 @@ private fun AliveSlot(
     }
 }
 
-/** 景深按钮：常规按钮底 + 彩色字（与光栅 `DepthButton` 逐字一致）。 */
+/** 景深按钮：玻璃浮页淡底与主题色或警示色文字。 */
 @Composable
 private fun AliveDepthButton(
     text: String,
@@ -1148,7 +1204,7 @@ private fun AliveDepthButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
-    Button(
+    GlassDialogButton(
         onClick = onClick,
         modifier = modifier,
         enabled = enabled,

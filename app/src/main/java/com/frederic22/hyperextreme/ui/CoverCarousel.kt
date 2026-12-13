@@ -509,7 +509,7 @@ private fun CoverCard(
     // 状态胶囊的玻璃（2026-11-13）：**每张卡自己一个 backdrop**，磨的是自己的封面 ——
     // 这样胶囊随卡片移动。页面级共用一个 backdrop 的话，卡内胶囊会被画进 backdrop（自模糊）。
     val canBlur = remember { isRuntimeShaderSupported() }
-    val backdrop = if (canBlur) rememberLayerBackdrop { drawContent() } else null
+    val backdrop = if (canBlur) rememberLayerBackdrop() else null
     // 删除动画：整张卡（连上面的删除钮）一起缩小 + 淡出，播完由调用方删数据、列表自动补位。
     val removeAnim by animateFloatAsState(
         targetValue = if (removing) 0f else 1f,
@@ -542,7 +542,7 @@ private fun CoverCard(
                 // 玻璃背景取「卡片本体」（封面 + 底色 + 描边），胶囊在外层、不进这个层。
                 .then(if (backdrop != null) Modifier.layerBackdrop(backdrop) else Modifier)
                 .background(MiuixTheme.colorScheme.surfaceContainerHigh)
-                .squircleStroke({ CARD_STROKE_WIDTH }, { CARD_STROKE }, radius)
+                .cardStroke(radius)
                 // `enabled = false` 时不消费触摸：侧卡点击完全无响应，也不会抢走
                 // LazyRow 的拖动（2026-11-05 用户要求）。
                 .clickable(enabled = clickable, onClick = onClick),

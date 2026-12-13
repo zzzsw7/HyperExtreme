@@ -28,7 +28,7 @@ object AliveFlag {
     const val PROP_SCOPE = "debug.hyperextreme.alive_scope"
 
     /**
-     * 息屏样式：0 = 启航（圆球）、1 = 留光（相片）。见 `AliveStore.STYLE_*`。
+     * 息屏样式：0 = 启航（圆球）、1 = 留光（相片）、2 = 星月、3 = 轻启、4 = 山脉、5 = 银河。见 `AliveStore.STYLE_*`。
      *
      * 渲染器在 SystemUI 进程里读不到模块私有目录的 meta.json，所以样式也必须走属性。
      * 与 active / key / scope 一起推 —— 单独推会在重启渲染器时出现「先用旧样式画一帧」。

@@ -3,6 +3,7 @@ package com.frederic22.hyperextreme.data
 import android.content.res.AssetManager
 import android.graphics.Bitmap
 import android.util.Size
+import com.frederic22.hyperextreme.hook.AliveMaskMotion
 import com.frederic22.hyperextreme.hook.AliveLiuguang
 import com.frederic22.hyperextreme.hook.AliveMaskFrames
 import com.frederic22.hyperextreme.spatial.SpatialCrop
@@ -162,15 +163,23 @@ internal object AlivePreview {
         result
     }.getOrNull()
 
-    /** 留光 000 帧。按 LIUGUANG_FRAG 的画布坐标取景，使用运行时同一份遮罩。 */
-    fun renderLiuguang(
+    /** 遮罩样式的第 0 帧。按运行时画布取景，使用运行时同一份遮罩。 */
+    fun renderMask(
         assets: AssetManager,
         src: Bitmap,
         screen: Size,
         crop: SpatialCrop.Crop,
+        style: Int,
         outW: Int = OUT_W,
     ): Bitmap? = runCatching {
-        val base = AliveCrop.preview(src, crop, screen, outW)
+        val sequence = AliveMaskFrames.Sequence.forStyle(style)
+        val motion = sequence.motion
+        val raw = AliveCrop.preview(src, crop, screen, outW)
+        val base = if (motion != null) {
+            val radius = motion.blurAod * outW / screen.width * PREVIEW_BLUR_SCALE / 2f
+            AliveDesktopBlur.boxBlur(raw, radius.roundToInt().coerceAtLeast(1))
+        } else raw
+        if (raw !== base && raw !== src) raw.recycle()
         val outH = base.height
         val source = IntArray(outW * outH)
         try {
@@ -178,11 +187,11 @@ internal object AlivePreview {
         } finally {
             if (base !== src) base.recycle()
         }
-        val (mask, rearOff) = AliveMaskFrames.steadyPreview(assets)
-        val maskSize = AliveMaskFrames.SIZE
-        val side = outW * AliveLiuguang.SCALE_AOD
+        val (mask, rearOff) = AliveMaskFrames.steadyPreview(assets, sequence)
+        val maskSize = sequence.size
+        val side = outW * (motion?.scaleAod ?: AliveLiuguang.SCALE_AOD)
         val centerY = outH * AliveLiuguang.CENTER_Y_AOD
-        val radians = Math.toRadians(-AliveLiuguang.ROT_AOD.toDouble())
+        val radians = Math.toRadians(if (motion != null) 0.0 else -AliveLiuguang.ROT_AOD.toDouble())
         val cs = cos(radians).toFloat()
         val sn = sin(radians).toFloat()
         val aspect = screen.height.toFloat() / screen.width
@@ -197,7 +206,9 @@ internal object AlivePreview {
                 if (u !in 0f..1f || v !in 0f..1f) continue
                 val m = sampleRgb(mask, maskSize, maskSize, u, v)
                 if (m == 0) continue
-                val face = photoRgb(source, outW, outH, aspect, u, v)
+                val content = if (motion != null) AliveMaskMotion.CONTENT else 1f
+                val face = photoRgb(source, outW, outH, aspect,
+                    .5f + (u - .5f) / content, .5f + (v - .5f) / content)
                 val back = photoRgb(source, outW, outH, aspect, u - rearOff[0], v - rearOff[1])
                 val rearAlpha = (m shr 16 and 255) / 255f
                 val faceAlpha = (m shr 8 and 255) / 255f

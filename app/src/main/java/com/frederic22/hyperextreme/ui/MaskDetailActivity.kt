@@ -69,7 +69,6 @@ import java.io.File
  * 不用再 `BackHandler` 拦截）；一级页面（含 pager 位置）原样留在后台，回来时一秒恢复。
  */
 class MaskDetailActivity : ComponentActivity() {
-
     override fun onCreate(savedInstanceState: Bundle?) {
         // 诊断日志（2026-10-31）：用户报「点恢复到系统默认壁纸后二级页会重建」。
         // 有这一行就能一眼分清：重建 = 再出现一条 onCreate；`cfg` 两次对比还能看出是哪一项变了。

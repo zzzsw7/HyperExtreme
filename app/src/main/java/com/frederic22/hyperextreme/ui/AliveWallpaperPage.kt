@@ -248,11 +248,12 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
 
     fun apply(item: AliveItem) {
         if (!state.requireActivated()) return
-        // **AOD 没开就别应用**（2026-11-10 用户要求）：Alive 的两种样式（启航 / 留光）
+        // **AOD 没开就别应用**（2026-11-10 用户要求）：Alive 的六种样式
         // 都是给息屏显示做的，AOD 关着应用上去等于什么都没发生，白让用户以为坏了。
         // 判据 = 系统「息屏显示」总开关（`doze_always_on`，见 [AodState]）。
         // 2026-11-16：从 toast 改成弹窗（带一个「跳转」直达系统「息屏」一级页）。
         if (!AodState.enabled(ctx)) {
+            haptic()
             showAodWarn = true
             return
         }
@@ -336,9 +337,9 @@ internal fun AliveWallpaperDetail(state: MaskUiState) {
                         id = it.id,
                         cover = it.coverFile,
                         aliveCrop = it.coverCrop,
-                        // 状态胶囊（2026-11-13 用户要求）：息屏样式 = 启航（自转圆球）/ 留光（相纸）。
+                        // 状态胶囊（2026-11-13 用户要求）：息屏样式名称与弹窗共用。
                         // 判据就是组里存的 `style`，默认 `STYLE_QIHANG`。
-                        badge = if (it.style == AliveStore.STYLE_LIUGUANG) "留光" else "启航",
+                        badge = ALIVE_STYLE_LABELS.getOrElse(it.style) { ALIVE_STYLE_LABELS.first() },
                     )
                 },
                 initialPage = if (items.isEmpty()) 0 else 1,

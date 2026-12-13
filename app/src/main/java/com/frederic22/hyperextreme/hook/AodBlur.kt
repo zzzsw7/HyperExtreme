@@ -3,7 +3,6 @@ package com.frederic22.hyperextreme.hook
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.view.SurfaceControl
 import android.view.View
 import com.frederic22.hyperextreme.data.AliveFlag
 import com.frederic22.hyperextreme.data.AliveDesktopBlur
@@ -11,7 +10,6 @@ import com.frederic22.hyperextreme.data.AodEffectFlag
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import java.lang.ref.WeakReference
-import java.util.concurrent.Executor
 
 /**
  * **「AOD 壁纸模糊」**（2026-12-06 用户要求，跑在 **`com.android.systemui`** 进程）。
@@ -71,21 +69,12 @@ internal object AodBlur {
     /** 上次下发的半径，避免重复事务。 */
     @Volatile
     private var lastRadius = -1
-
-    // 覆盖 160ms 的壁纸模糊渐变及其后的合成帧。
-    private const val PASS_BLUR_REFRESH_MS = 280
-    private class PassBlurRefresh(val surface: SurfaceControl) {
-        var queued = false
-    }
-
-    private val applyingRefresh = ThreadLocal<PassBlurRefresh>()
-    @Volatile private var activeRefresh: PassBlurRefresh? = null
-    private var passBlurRefreshInstalled = false
+    private val blurGeneration = java.util.concurrent.atomic.AtomicLong()
 
     fun install(module: XposedModule, loader: ClassLoader): Boolean = try {
         val blurCls = Class.forName(CLS_BLUR, false, loader)
         val rootCls = Class.forName(CLS_VIEW_ROOT, false, loader)
-        passBlurRefreshInstalled = installPassBlurRefresh(module)
+        installTipVisibilityFix(module, rootCls)
 
         // 1) BlurUtils 实例（SystemUI 的 @Singleton，构造时抓一次）
         blurCls.declaredConstructors.firstOrNull()?.let { ctor ->
@@ -114,19 +103,11 @@ internal object AodBlur {
         val dozeCls = Class.forName(CLS_DOZE, false, loader)
         val started = dozeCls.declaredMethods.firstOrNull { it.name == "onDreamingStarted" }
         val stopped = dozeCls.declaredMethods.firstOrNull { it.name == "onDreamingStopped" }
-        val aodStarted = runCatching {
-            dozeCls.getDeclaredField("mAodStarted").apply { isAccessible = true }
-        }.getOrNull()
-
         started?.let { m ->
             module.hook(m).intercept(object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
-                    val service = chain.getThisObject()
-                    val wasStarted = runCatching { aodStarted?.getBoolean(service) }.getOrNull()
                     val result = chain.proceed()
-                    val entered = wasStarted == false &&
-                        runCatching { aodStarted?.getBoolean(service) }.getOrNull() == true
-                    apply(true, "onDreamingStarted", entered)
+                    apply(true, "onDreamingStarted")
                     return result
                 }
             })
@@ -134,7 +115,6 @@ internal object AodBlur {
         stopped?.let { m ->
             module.hook(m).intercept(object : XposedInterface.Hooker {
                 override fun intercept(chain: XposedInterface.Chain): Any? {
-                    activeRefresh = null
                     val result = chain.proceed()
                     apply(false, "onDreamingStopped")
                     return result
@@ -153,37 +133,31 @@ internal object AodBlur {
         false
     }
 
-    /**
-     * BlurUtils 在调用内构造 RenderThread 事务，之后才随绘制帧合并提交。
-     * 将刷新请求加入本轮第一个实际写入非零模糊半径的事务。
-     */
-    private fun installPassBlurRefresh(module: XposedModule): Boolean = runCatching {
-        val txClass = SurfaceControl.Transaction::class.java
-        val force = txClass.getMethod("setForceRefresh", SurfaceControl::class.java, Int::class.javaPrimitiveType)
-        val radiusSetter = txClass.getMethod(
-            "setBackgroundBlurRadius", SurfaceControl::class.java, Int::class.javaPrimitiveType,
-        )
-        module.hook(radiusSetter).intercept(object : XposedInterface.Hooker {
-            override fun intercept(chain: XposedInterface.Chain): Any? {
-                val result = chain.proceed()
-                val request = applyingRefresh.get()?.takeIf { it === activeRefresh && !it.queued } ?: return result
-                val target = chain.getArg(0) as? SurfaceControl ?: return result
-                val radius = chain.getArg(1) as? Int ?: return result
-                if (target !== request.surface || radius <= 0 || !target.isValid) return result
-                runCatching {
-                    val tx = chain.getThisObject() as SurfaceControl.Transaction
-                    force.invoke(tx, target, PASS_BLUR_REFRESH_MS)
-                    request.queued = true
-                    tx.addTransactionCommittedListener(Executor { mainHandler.post(it) }) {
-                        HookRuntime.log("AOD_BLUR 柔光刷新事务已提交 target=$target radius=$radius ${PASS_BLUR_REFRESH_MS}ms")
+    // gxzw_anim 可能早于 onDreamingStarted 挂载。框架在 attach 时无条件传 true，
+    // 而提示容器在没有 ViewRoot 的阶段就可能已设为 GONE。
+    private fun installTipVisibilityFix(module: XposedModule, root: Class<*>) {
+        runCatching {
+            val update = root.getDeclaredMethod(
+                "updateTextureState", View::class.java, Boolean::class.javaPrimitiveType,
+            )
+            module.hook(update).intercept(object : XposedInterface.Hooker {
+                override fun intercept(chain: XposedInterface.Chain): Any? {
+                    val view = chain.getArg(0) as? View ?: return chain.proceed()
+                    if (chain.getArg(1) != true || view.visibility == View.VISIBLE || view.id <= 0) {
+                        return chain.proceed()
                     }
-                }.onFailure { HookRuntime.log("AOD_BLUR 柔光刷新请求失败：$it") }
-                return result
-            }
-        })
-        HookRuntime.log("AOD_BLUR 已挂全屏 AOD 柔光强制刷新")
-        true
-    }.onFailure { HookRuntime.log("AOD_BLUR 柔光刷新接口不可用：$it") }.getOrDefault(false)
+                    val correct = runCatching {
+                        view.resources.getResourceEntryName(view.id) == "gxzw_tip_container" &&
+                            !isAliveActive() && HookRuntime.systemProperty(AodEffectFlag.PROP).trim() == "1" &&
+                            Settings.Secure.getInt(view.context.contentResolver, "full_screen_aod_on", 0) == 1
+                    }.getOrDefault(false)
+                    if (!correct) return chain.proceed()
+                    return chain.proceed(arrayOf<Any?>(view, false))
+                }
+            })
+            HookRuntime.log("AOD_BLUR 已挂隐藏 gxzw_tip_container 的 PassBlur 可见性修正")
+        }.onFailure { HookRuntime.log("AOD_BLUR 提示容器可见性修正挂载失败 $it") }
+    }
 
     /**
      * 过渡档数与每档间隔（2026-12-06 用户要求：**5 档、总时长保持 160ms 不变**）。
@@ -208,10 +182,12 @@ internal object AodBlur {
      * * **Alive 壁纸激活 ⇒ 不模糊**（用户 2026-12-06 要求：Alive 的层在窗口之下也会被糊，
      *   但 Alive 本身已有 AOD 表现，这里主动让路；退出时仍然清零，避免残留）。
      */
-    private fun apply(on: Boolean, where: String, entered: Boolean = false) {
+    private fun apply(on: Boolean, where: String) {
         val enabled = HookRuntime.systemProperty(AodEffectFlag.PROP).trim() == "1"
+        val generation = blurGeneration.incrementAndGet()
+        val alive = isAliveActive()
         if (on && !enabled) return
-        if (on && isAliveActive()) {
+        if (on && alive) {
             HookRuntime.log("AOD_BLUR $where：Alive 壁纸激活，跳过模糊")
             return
         }
@@ -231,38 +207,26 @@ internal object AodBlur {
             return
         }
 
-        if (on && entered && passBlurRefreshInstalled) {
-            activeRefresh = runCatching {
-                if (Settings.Secure.getInt(view.context.contentResolver, "full_screen_aod_on", 0) != 1) {
-                    return@runCatching null
-                }
-                val target = root.javaClass.getMethod("getSurfaceControl").invoke(root) as? SurfaceControl
-                target?.takeIf { it.isValid }?.let(::PassBlurRefresh)
-            }.getOrNull()
-        }
-        val refresh = if (on) activeRefresh else null
         val max = maxRadiusPx()
 
         // 进入：20% → 40% → 60% → 80% → 100%；退出反向到 0
-        val sequence = if (on) {
-            (1..STEP_COUNT).map { max * it / STEP_COUNT }
-        } else {
-            (STEP_COUNT - 1 downTo 0).map { max * it / STEP_COUNT }
+        // Alive 入场没有加窗口模糊，退出不能从 80% 开始补一轮。
+        // 快速唤醒也只从本轮实际下发的半径往下走。
+        val sequence = when {
+            on -> (1..STEP_COUNT).map { max * it / STEP_COUNT }
+            lastRadius <= 0 -> return
+            alive -> listOf(0)
+            else -> (STEP_COUNT - 1 downTo 0).map { max * it / STEP_COUNT }.filter { it < lastRadius }
         }
 
         sequence.forEachIndexed { index, radius ->
             mainHandler.postDelayed({
+                if (generation != blurGeneration.get()) return@postDelayed
                 runCatching {
-                    val request = refresh?.takeIf { it === activeRefresh && !it.queued && radius > 0 }
-                    if (radius == lastRadius && request == null) return@postDelayed
+                    if (radius == lastRadius) return@postDelayed
                     val rootCls = Class.forName(CLS_VIEW_ROOT)
                     val applyBlur = bu.javaClass.getMethod("applyBlur", rootCls, Int::class.javaPrimitiveType)
-                    if (request != null) applyingRefresh.set(request)
-                    try {
-                        applyBlur.invoke(bu, root, radius)
-                    } finally {
-                        if (request != null) applyingRefresh.remove()
-                    }
+                    applyBlur.invoke(bu, root, radius)
                     lastRadius = radius
                     HookRuntime.log("AOD_BLUR $where：applyBlur($radius)（第 ${index + 1}/${STEP_COUNT} 档）")
                 }.onFailure { HookRuntime.log("AOD_BLUR $where：applyBlur 失败 $it") }

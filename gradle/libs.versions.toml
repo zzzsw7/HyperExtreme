@@ -11,7 +11,7 @@ androidx-activity = "1.13.0"
 #    向前兼容），实测 compileReleaseKotlin 通过 ⇒ 不必跟着升整条工具链。
 # ⚠️ TabRow 的「动画跑两次」rc04 没修（GlassTabRow.kt 与 rc03 逐字节相同），代码里有临时补丁。
 # rc05 调整弹层模糊与配色，GlassTabRow 实现与 rc04 一致。
-miuix = "0.9.5-rc05"
+miuix = "0.9.5-rc06"
 # ONNX Runtime **完整版**（支持 .onnx 与 .ort）：mobile minimal build 缺 ConvInteger /
 # 一堆 custom op，实测跑不动 DA V2 int8，2026-10-22 按用户要求退回完整版。
 onnxruntime-android = "1.31.0"

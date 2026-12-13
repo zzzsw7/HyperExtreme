@@ -540,6 +540,7 @@ uniform float uContent;      // 官方 values[3]：AOD 1.0 / 锁屏-桌面 aspec
  * 被 `clamp` 压成一条边缘列 —— 真机表现就是「下层相卡全是横条纹」。
  * 减掉它，衬纸采到的是「上层同一位置的画面，整体平移过去」。
  */
+uniform bool uGrayMask;
 uniform vec2 uRearOff;
 
 // 相纸外框在 720 画布里的位置（复刻素材几何，逐帧对齐过）
@@ -564,7 +565,8 @@ void main() {
         gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    vec3 m = texture2D(uMask, muv).rgb;
+    vec4 rawMask = texture2D(uMask, muv);
+    vec3 m = uGrayMask ? vec3(0.0, rawMask.a, 0.0) : rawMask.rgb;
 
     // ⚠️ 内容取景必须在 **quad 空间**做（官方 `u_contentMatrix` =
     //    `T(.5) S(aspect/content, 1/content) T(-.5)` 作用在 quad UV 上）。

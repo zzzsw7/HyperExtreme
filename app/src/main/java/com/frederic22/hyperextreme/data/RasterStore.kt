@@ -1051,8 +1051,9 @@ internal object RasterStore {
         group: RasterGroup,
         video: String,
         allKeyframes: Boolean = false,
+        source: File? = group.depthFileOf(video),
     ): DepthVideoTranscoder.Result {
-        val depth = group.depthFileOf(video)
+        val depth = source
             ?: return DepthVideoTranscoder.Result(false, 0, 0, 0, "组路径异常")
         if (!depth.isFile) return DepthVideoTranscoder.Result(false, 0, 0, 0, "景深文件不存在")
         val out = group.alphaFileOf(video)
@@ -1081,7 +1082,7 @@ internal object RasterStore {
      *
      * @return null = 成功；非空 = 给用户看的失败原因。
      */
-    fun requestVideoDepth(ctx: Context, group: RasterGroup, video: String): String? {
+    fun requestVideoDepth(ctx: Context, group: RasterGroup, video: String, output: RasterGroup = group): String? {
         // 源：**全 I 帧**（2026-11-29 起裁剪直出，`kfOrMain` 对旧数据仍优先 `.kf.mp4`）。
         // 全 I 帧没有 P/B 依赖链、每帧独立解码 ⇒ 喂 `video_segment` 比普通 GOP 快。
         val src = group.keyframeFileOf(video)?.takeIf { it.isFile } ?: File(group.dir, video)
@@ -1144,7 +1145,7 @@ internal object RasterStore {
                                 settled = true
                                 break
                             }
-                            val dst = group.depthFileOf(video) ?: return "组路径异常"
+                            val dst = output.depthFileOf(video) ?: return "组路径异常"
                             if (!outFile.isFile || outFile.length() == 0L) {
                                 lastErr = "产物为空"
                                 settled = true

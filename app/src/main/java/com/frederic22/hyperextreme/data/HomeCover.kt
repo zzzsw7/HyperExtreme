@@ -86,11 +86,15 @@ internal object HomeCover {
      * 当前这张图**从哪来**（2026-11-27）。
      *
      * 主页的「显示区域」（`HomeBg.CROP_KEY` 那组 `cx/cy/zoom`）只属于**自定义背景**那张图；
-     * 同步封面进入主页前已处理自身取景，主页只按容器铺满。
+     * Alive 同步封面按自己的取景绘制，其余同步封面由主页居中铺满。
      * 以前不区分来源 ⇒ 只要调过自定义背景的显示区域，同步封面也会被按同一组 `cx/cy`
      * 平移（用户 2026-11-27 报的「错位，方向和幅度与调整页完全一致」）。
      */
     var imageSource by mutableStateOf(Source.NONE)
+        private set
+
+    /** 仅 Alive 同步封面使用。原图与光栅共用解码路径，取景交给主页一次完成。 */
+    var aliveCrop by mutableStateOf<SpatialCrop.Crop?>(null)
         private set
 
     /** [image] 的来源。 */
@@ -108,8 +112,7 @@ internal object HomeCover {
     /** 最近一次解码结果。与 [pixelCover] / [pixelStamp] 一起构成"同一张图"的判据。 */
     private data class Cover(
         val file: File,
-        val crop: SpatialCrop.Crop? = null,
-        val screen: Size? = null,
+        val aliveCrop: SpatialCrop.Crop? = null,
         val spatialSource: RectF? = null,
     )
 
@@ -147,11 +150,12 @@ internal object HomeCover {
                 do {
                     dirty = false
                     val follow = wantSync
-                    val (bitmap, source) = withContext(Dispatchers.IO) {
+                    val (bitmap, source, crop) = withContext(Dispatchers.IO) {
                         val (cover, source) = resolve(app, follow)
-                        imageFor(cover) to source
+                        Triple(imageFor(cover), source, cover?.aliveCrop)
                     }
                     image = bitmap
+                    aliveCrop = if (bitmap == null) null else crop
                     // 与 image 同步写：主页据此决定要不要套用自定义背景的「显示区域」。
                     imageSource = if (bitmap == null) Source.NONE else source
                 } while (dirty)
@@ -231,7 +235,7 @@ internal object HomeCover {
                     val id = prefs.aliveActiveId
                     if (id.isEmpty()) return@runCatching null
                     val item = AliveStore.list(ctx).firstOrNull { it.id == id } ?: return@runCatching null
-                    item.coverFile?.let { Cover(it, item.coverCrop, AliveCrop.screenSize(ctx)) }
+                    item.coverFile?.let { Cover(it, aliveCrop = item.coverCrop) }
                 }
             }
         }.getOrNull()
@@ -246,18 +250,16 @@ internal object HomeCover {
     private fun imageFor(cover: Cover?): ImageBitmap? {
         val file = cover?.file ?: return null
         val stamp = file.lastModified() * 31 + file.length()
+        val key = if (cover.aliveCrop == null) cover else cover.copy(aliveCrop = null)
         val cached = pixel
-        if (cached != null && pixelCover == cover && pixelStamp == stamp) return cached
+        if (cached != null && pixelCover == key && pixelStamp == stamp) return cached
 
-        val crop = cover.crop
-        val screen = cover.screen
         val decoded = when {
-            crop != null && screen != null -> AliveStore.decodeCropped(file, crop, screen, screen.width)
             cover.spatialSource != null -> RasterStore.decodeCard(file, cover.spatialSource, SHORT_SIDE)
             else -> SpatialDepth.decodePreview(file, SHORT_SIDE)
         } ?: return null
         val bitmap = decoded.asImageBitmap()
-        pixelCover = cover
+        pixelCover = key
         pixelStamp = stamp
         pixel = bitmap
         return bitmap
